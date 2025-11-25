@@ -112,4 +112,3 @@ Pull — получение изменений с GitHub
 
 
 
-<img width="468" height="729" alt="image" src="https://github.com/user-attachments/assets/0e52800a-221e-4991-af04-e6e4b2288180" />
