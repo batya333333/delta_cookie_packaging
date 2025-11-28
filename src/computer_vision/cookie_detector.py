@@ -1,16 +1,26 @@
-class CookieDetector:
-    def __init__(self,model_path=None):
-        self.model_path = model_path
-        print(f"Initializing CookieDetector with model: {model_path}")
+import logging
+from typing import Optional, Tuple
 
-    def get_frame(self, frame):
-        """Заглушка
-        Должен быть YOLO (you look only once)/hsv/морфология
-        Сейчас возвращается тестовая координата
+
+class CookieDetector:
+    def __init__(self, model_path: Optional[str] = None):
+        self.model_path = model_path
+        self.logger = logging.getLogger(__name__)
+        self.logger.info(
+            "CookieDetector initialized with model=%s (stub implementation)",
+            model_path,
+        )
+
+    def detect(self, frame) -> Tuple[bool, Tuple[int, int]]:
         """
+        Temporary placeholder that marks the image center as the cookie position.
+        """
+        if frame is None:
+            self.logger.error("Detector received empty frame")
+            return False, (0, 0)
+
         height, width = frame.shape[:2]
-        center_x = width//2
-        center_y=height//2
-        detected = True
-        x, y = center_x, center_y
-        return detected, (x, y)
+        center_x = width // 2
+        center_y = height // 2
+        self.logger.debug("Stub detection: (%s, %s)", center_x, center_y)
+        return True, (center_x, center_y)
