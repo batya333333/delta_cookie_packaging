@@ -3,6 +3,8 @@ import time
 from dataclasses import dataclass
 from typing import Callable, List, Optional
 
+from .lifecycle import log_event
+
 
 @dataclass
 class RobotCommand:
@@ -15,6 +17,9 @@ class RobotCommand:
 
     id: int
     kind: str  # "move" | "pick" | "place" | "home" | "stop"
+    x_mm: Optional[float] = None
+    y_mm: Optional[float] = None
+    z_mm: Optional[float] = None
     timeout_ms: int = 1000
     status: str = "pending"  # pending | sent | ack | failed | timeout
     error: Optional[str] = None
@@ -50,8 +55,20 @@ class CommandQueue:
             dropped.status = "failed"
             dropped.error = "queue_full"
             self.log.warning("Dropped command %s: queue_full", dropped.id)
+            log_event(
+                "queue_drop",
+                cookie_id=dropped.id,
+                cmd_kind=dropped.kind,
+                reason="queue_full",
+            )
         self._queue.append(cmd)
         self.log.debug("Enqueued command %s (%s)", cmd.id, cmd.kind)
+        log_event(
+            "queued",
+            cookie_id=cmd.id,
+            cmd_kind=cmd.kind,
+            queue_len=len(self._queue),
+        )
 
     def tick(self) -> None:
         """
@@ -72,6 +89,11 @@ class CommandQueue:
                 current.status = "timeout"
                 current.error = "timeout"
                 self.log.warning("Command %s timed out", current.id)
+                log_event(
+                    "timeout",
+                    cookie_id=current.id,
+                    cmd_kind=current.kind,
+                )
                 self._queue.pop(0)
                 return
 
@@ -82,10 +104,21 @@ class CommandQueue:
                 current.status = "sent"
                 current.sent_ms = now
                 self.log.info("Sent command %s (%s)", current.id, current.kind)
+                log_event(
+                    "sent",
+                    cookie_id=current.id,
+                    cmd_kind=current.kind,
+                )
             except Exception as exc:  # pragma: no cover
                 current.status = "failed"
                 current.error = f"send_error:{exc}"
                 self.log.exception("Failed to send command %s", current.id)
+                log_event(
+                    "failed",
+                    cookie_id=current.id,
+                    cmd_kind=current.kind,
+                    reason=str(exc),
+                )
                 self._queue.pop(0)
 
     def on_ack(self, command_id: int, ok: bool, error: Optional[str] = None) -> None:
@@ -113,6 +146,12 @@ class CommandQueue:
             "Command %s finished with status=%s",
             current.id,
             current.status,
+        )
+        log_event(
+            current.status,
+            cookie_id=current.id,
+            cmd_kind=current.kind,
+            reason=current.error,
         )
         self._queue.pop(0)
 

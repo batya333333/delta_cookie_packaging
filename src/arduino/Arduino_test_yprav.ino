@@ -105,7 +105,7 @@ void setup() {
   while (!Serial) { ; }  // Ожидание Serial (для Arduino с USB)
   
   Serial.println("\n===================================");
-  Serial.println("🤖 ROBOT CONTROLLER INITIALIZING");
+  Serial.println("ROBOT CONTROLLER INITIALIZING");
   Serial.println("===================================");
   
   setupPins();
@@ -118,8 +118,8 @@ void setup() {
   // Возврат в домашнюю позицию
   homeRobot();
   
-  Serial.println("✅ Robot ready!");
-  Serial.println("📋 Commands: MOVE, GRIP, STATUS, HOME, HELP");
+  Serial.println("Robot ready!");
+  Serial.println("Commands: MOVE, GRIP, STATUS, HOME, HELP");
   printHelp();
 }
 
@@ -194,7 +194,7 @@ void processSerialCommand() {
   DeserializationError error = deserializeJson(doc, command);
   
   if (error) {
-    Serial.println("❌ Invalid JSON format");
+    Serial.println("Invalid JSON format");
     return;
   }
   
@@ -213,16 +213,16 @@ void processSerialCommand() {
     Serial.println(z);
     
     if (moveToPosition(x, y, z)) {
-      Serial.println("✅ Move completed");
+      Serial.println("Move completed");
     } else {
-      Serial.println("❌ Move failed");
+      Serial.println("Move failed");
     }
     
   } else if (strcmp(cmdType, "grip") == 0) {
     // Команда захвата
     bool close = doc["close"] | false;
     controlGripper(close);
-    Serial.println(close ? "✅ Gripper closed" : "✅ Gripper opened");
+    Serial.println(close ? "Gripper closed" : "Gripper opened");
     
   } else if (strcmp(cmdType, "status") == 0) {
     // Запрос статуса
@@ -241,7 +241,7 @@ void processSerialCommand() {
     printHelp();
     
   } else {
-    Serial.println("❌ Unknown command");
+    Serial.println("Unknown command");
   }
 }
 
@@ -252,7 +252,7 @@ bool moveToPosition(float x, float y, float z) {
   
   // Проверка безопасности
   if (!checkSafety(target)) {
-    Serial.println("⚠️ Safety check failed");
+    Serial.println("Safety check failed");
     return false;
   }
   
@@ -313,7 +313,7 @@ JointAngles calculateIK(Point3D target) {
   
   // Проверка достижимости
   if (r > L1 + L2) {
-    Serial.println("⚠️ Target beyond reach");
+    Serial.println("Target beyond reach");
     return angles;
   }
   
@@ -339,15 +339,15 @@ JointAngles calculateIK(Point3D target) {
 bool checkSafety(Point3D target) {
   // Проверка рабочей зоны
   if (target.x < WORKSPACE_X_MIN || target.x > WORKSPACE_X_MAX) {
-    Serial.print("❌ X out of workspace: "); Serial.println(target.x);
+    Serial.print("X out of workspace: "); Serial.println(target.x);
     return false;
   }
   if (target.y < WORKSPACE_Y_MIN || target.y > WORKSPACE_Y_MAX) {
-    Serial.print("❌ Y out of workspace: "); Serial.println(target.y);
+    Serial.print("Y out of workspace: "); Serial.println(target.y);
     return false;
   }
   if (target.z < WORKSPACE_Z_MIN || target.z > WORKSPACE_Z_MAX) {
-    Serial.print("❌ Z out of workspace: "); Serial.println(target.z);
+    Serial.print("Z out of workspace: "); Serial.println(target.z);
     return false;
   }
   
@@ -355,7 +355,7 @@ bool checkSafety(Point3D target) {
   if (digitalRead(LIMIT_X_MIN) == LOW || digitalRead(LIMIT_X_MAX) == LOW ||
       digitalRead(LIMIT_Y_MIN) == LOW || digitalRead(LIMIT_Y_MAX) == LOW ||
       digitalRead(LIMIT_Z_MIN) == LOW || digitalRead(LIMIT_Z_MAX) == LOW) {
-    Serial.println("⚠️ Limit switch triggered!");
+    Serial.println("Limit switch triggered!");
     return false;
   }
   
@@ -376,7 +376,7 @@ void controlGripper(bool close) {
 
 // ============= ЭКСТРЕННАЯ ОСТАНОВКА =============
 void emergencyStop() {
-  Serial.println("🛑 EMERGENCY STOP!");
+  Serial.println("EMERGENCY STOP!");
   
   // Останавливаем двигатели
   stepperX.stop();
@@ -393,7 +393,7 @@ void emergencyStop() {
   
   while (true) {
     // Бесконечный цикл - требуется перезагрузка
-    Serial.println("🛑 System halted - press RESET");
+    Serial.println("System halted - press RESET");
     delay(5000);
   }
 }
@@ -401,12 +401,12 @@ void emergencyStop() {
 // ============= ПРОВЕРКА КОНЦЕВЫХ ВЫКЛЮЧАТЕЛЕЙ =============
 void checkLimitSwitches() {
   if (digitalRead(LIMIT_X_MIN) == LOW) {
-    Serial.println("⚠️ X MIN limit reached");
+    Serial.println("X MIN limit reached");
     stepperX.stop();
     stepperX.setCurrentPosition(0);
   }
   if (digitalRead(LIMIT_X_MAX) == LOW) {
-    Serial.println("⚠️ X MAX limit reached");
+    Serial.println("X MAX limit reached");
     stepperX.stop();
   }
   // Аналогично для Y и Z
@@ -430,15 +430,15 @@ void sendStatus() {
 
 // ============= ВОЗВРАТ В ДОМАШНЮЮ ПОЗИЦИЮ =============
 void homeRobot() {
-  Serial.println("🏠 Homing robot...");
+  Serial.println("Homing robot...");
   moveToPosition(HOME_X, HOME_Y, HOME_Z);
   controlGripper(false);  // Открыть захват
-  Serial.println("✅ Robot homed");
+  Serial.println("Robot homed");
 }
 
 // ============= ВЫВОД СПРАВКИ =============
 void printHelp() {
-  Serial.println("\n📖 AVAILABLE COMMANDS:");
+  Serial.println("\nAVAILABLE COMMANDS:");
   Serial.println("  {\"type\":\"move\",\"x\":150,\"y\":150,\"z\":50}  - Move to position");
   Serial.println("  {\"type\":\"grip\",\"close\":true}              - Close gripper");
   Serial.println("  {\"type\":\"grip\",\"close\":false}             - Open gripper");

@@ -1,7 +1,8 @@
 import logging
 import sys
 import time
-from typing import Optional
+import json
+from typing import Any, Dict, Optional
 
 try:
     import serial  # type: ignore
@@ -74,6 +75,19 @@ class SerialInterface:
             return
         msg = f"{a1:.3f},{a2:.3f},{a3:.3f}\n"
         self.logger.debug("Sending angles: %s", msg.strip())
+        self.ser.write(msg.encode())
+
+    def send_json(self, payload: Dict[str, Any]) -> None:
+        """
+        Отправка JSON-команды, совместимой с прошивкой Arduino_test_yprav.ino.
+        Пример payload:
+        {"type": "move", "x": 150, "y": 150, "z": 50}
+        """
+        if self.ser is None:
+            self.logger.error("Serial interface is not initialized")
+            return
+        msg = json.dumps(payload, separators=(",", ":")) + "\n"
+        self.logger.debug("Sending JSON: %s", msg.strip())
         self.ser.write(msg.encode())
 
     def close(self) -> None:
