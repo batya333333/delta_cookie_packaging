@@ -1,0 +1,15 @@
+# для test_on_media и camera_to_arduino
+python>=3.9
+
+ultralytics
+opencv-python
+numpy
+pyserial
+
+# стандартные библиотеки (входят в Python, pip не нужен):
+# json
+# time
+# os
+# glob
+# datetime
+# collections
