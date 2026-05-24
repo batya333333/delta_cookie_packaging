@@ -412,7 +412,6 @@ def run_on_photos(model, cam_mtx, dist):
 
         print(f"\n--- Фото {idx + 1}/{len(images)}: {os.path.basename(img_path)} ---")
 
-        # Детекция (без трекинга — на фото track не работает)
         results = model.predict(frame, imgsz=YOLO_IMGSZ, conf=YOLO_CONF, verbose=False)
 
         cookies_data = []
