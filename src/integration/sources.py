@@ -33,11 +33,11 @@ class CircleDemoSource(BaseSource):
 
     def __init__(
         self,
-        radius_mm: float = 100.0,
-        z_mm: float = 50.0,
+        radius_mm: float = 80.0,
+        z_mm: float = 620.0,
         period_s: float = 5.0,
-        center_x_mm: float = 150.0,
-        center_y_mm: float = 150.0,
+        center_x_mm: float = 0.0,
+        center_y_mm: float = 0.0,
         cookie_id: int = 1,
     ):
         self.logger = logging.getLogger(__name__)

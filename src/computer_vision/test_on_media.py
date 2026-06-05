@@ -6,12 +6,12 @@ import os
 import glob
 from datetime import datetime
 from collections import defaultdict, deque
+from pathlib import Path
+
 from ultralytics import YOLO
 
-###Код для теста модели на статических изображениях или видео.
-
-# Путь к модели YOLO
-MODEL_PATH = "runs/detect/train6/weights/best.pt"
+# Путь к модели YOLO (относительно этого файла)
+MODEL_PATH = str(Path(__file__).parent / "models" / "medium" / "best.pt")
 
 
 VIDEO_PATH = "videos/test5.MOV"  # .mp4, .avi, .mov
@@ -31,7 +31,7 @@ CAMERA_HEIGHT_MM = 400.0    # высота камеры над конвейер�
 COOKIE_THICKNESS_MM = 8.0   # толщина печенья (мм) это Z координата
 
 # Калибровка (если есть файл — подгрузит, если нет то жопа, но без него тоже заработает)
-CALIBRATION_FILE = "calibration.npz"
+CALIBRATION_FILE = str(Path(__file__).parent / "calibration.npz")
 
 # Скорость
 HISTORY_LENGTH = 20

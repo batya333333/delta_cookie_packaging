@@ -22,6 +22,11 @@ def _make_source(mode: str) -> BaseSource:
     raise ValueError(f"Unknown SOURCE_MODE={mode!r}")
 
 
+# Z-координата подъезда к печенью в системе координат Arduino (мм).
+# Рабочая зона Arduino: Z [500, 900], Z_HOME=700, больше Z = выше.
+_Z_APPROACH = 620.0
+
+
 def _make_sender(serial: SerialInterface) -> Callable[[RobotCommand], None]:
     def sender(cmd: RobotCommand) -> None:
         if cmd.kind == "move":
@@ -29,9 +34,9 @@ def _make_sender(serial: SerialInterface) -> Callable[[RobotCommand], None]:
                 raise ValueError("move command requires x_mm, y_mm, z_mm")
             payload = {
                 "type": "move",
-                "x": cmd.x_mm,
-                "y": cmd.y_mm,
-                "z": cmd.z_mm,
+                "x": round(cmd.x_mm, 1),
+                "y": round(cmd.y_mm, 1),
+                "z": round(cmd.z_mm, 1),
             }
         elif cmd.kind == "pick":
             payload = {"type": "grip", "close": True}
@@ -48,12 +53,12 @@ def _make_sender(serial: SerialInterface) -> Callable[[RobotCommand], None]:
 def run_integration_loop(
     mode: str = "demo",
     *,
-    x_min: float = 0.0,
-    x_max: float = 300.0,
-    y_min: float = 0.0,
-    y_max: float = 300.0,
-    z_min: float = 0.0,
-    z_max: float = 150.0,
+    x_min: float = -180.0,
+    x_max: float = 180.0,
+    y_min: float = -180.0,
+    y_max: float = 180.0,
+    z_min: float = 500.0,
+    z_max: float = 900.0,
     max_speed_mm_per_s: float = 2000.0,
     max_age_ms: int = 200,
 ) -> None:
@@ -101,8 +106,8 @@ def run_integration_loop(
                         kind="move",
                         x_mm=validated.coord.x_mm,
                         y_mm=validated.coord.y_mm,
-                        z_mm=validated.coord.z_mm,
-                        timeout_ms=1000,
+                        z_mm=_Z_APPROACH,
+                        timeout_ms=5000,
                     )
                     queue.enqueue(cmd)
 
