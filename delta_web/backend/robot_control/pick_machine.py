@@ -15,6 +15,7 @@ Z-соглашение прошивки: МЕНЬШЕ Z = ВЫШЕ, БОЛЬШЕ
 
 from __future__ import annotations
 
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Optional
@@ -74,6 +75,9 @@ class PickMachine:
     WAIT_RELEASE = "wait_release"
     WAIT_APPROACH_ALIGN = "wait_approach_align"   # подлетели, ждём остановки перед доводкой
     ALIGNING = "aligning"                         # камера платформы двигает робота
+    WAIT_DROP_DOWN = "wait_drop_down"             # опускание в точке сброса (drop_z)
+    WAIT_DROP_UP = "wait_drop_up"                 # подъём после сброса
+    GRIP_DWELL_S = 0.4                            # как в прошивке: GRIP_DWELL_MS / VACUUM_DWELL_MS
 
     def __init__(self, link: DeltaLink, config: Optional[PickConfig] = None):
         self.link = link
@@ -85,23 +89,42 @@ class PickMachine:
         self.target: Optional[tuple[float, float]] = None
         self.target_id: Optional[int] = None
         self.cycles_done = 0
+        self.cycles_failed = 0
+        self.last_result: Optional[str] = None        # '' — успех, иначе текст ошибки последнего цикла
+        self.on_finish = None                         # callback(cookie_id, ok: bool, error: str)
         self._cmd_id: Optional[int] = None
         self._last_change = 0.0
+        self._dwell_until = 0.0
+        self._lock = threading.RLock()                # tick()/start()/abort() зовут из нескольких потоков
+        self._step_cmd_id: Optional[int] = None       # id последнего хода Python-цикла — проверяем его результат
+        self.mover = None                             # mover(x, y, z) → id: ход с нарезкой (ставит приложение)
 
     def is_busy(self) -> bool:
         return self.state != self.IDLE
 
+    def _move(self, x: float, y: float, z: float) -> Optional[int]:
+        cid = self.mover(x, y, z) if self.mover else self.link.move(x, y, z)
+        self._step_cmd_id = cid
+        return cid
+
     def start(self, x_mm: float, y_mm: float, cookie_id: Optional[int] = None,
               skip_align: bool = False) -> bool:
+        with self._lock:
+            return self._start_locked(x_mm, y_mm, cookie_id, skip_align)
+
+    def _start_locked(self, x_mm: float, y_mm: float, cookie_id: Optional[int] = None,
+                      skip_align: bool = False) -> bool:
         if self.is_busy():
             return False
+        self._step_cmd_id = None
+        self.last_result = None
         self.target = (x_mm, y_mm)
         self.target_id = cookie_id
         self._last_change = time.time()
 
         if self.cfg.align_before_pick and self.aligner is not None and not skip_align:
             # сначала подлёт, потом камера платформы поправит XY, и только тогда цикл
-            self.link.move(x_mm, y_mm, self.cfg.z_approach)
+            self._move(x_mm, y_mm, self.cfg.z_approach)
             self._align_result = None
             self._go(self.WAIT_APPROACH_ALIGN)
             return True
@@ -122,7 +145,7 @@ class PickMachine:
             self._go(self.WAIT_FIRMWARE)
             return True
 
-        self.link.move(x_mm, y_mm, self.cfg.z_approach)
+        self._move(x_mm, y_mm, self.cfg.z_approach)
         self._go(self.WAIT_APPROACH)
         return True
 
@@ -138,9 +161,16 @@ class PickMachine:
 
     def tick(self) -> Optional[str]:
         """
-        Вызывается каждый кадр; двигает автомат вперёд, когда робот свободен.
-        Возвращает текст для лога, если цикл прервался по таймауту.
+        Двигает автомат вперёд, когда робот свободен. Зовётся из фонового тикера
+        приложения (всегда, пока цикл идёт) и из авто-режима. Потокобезопасно.
+        Возвращает текст для лога, если цикл прервался.
         """
+        if self.state == self.IDLE:
+            return None
+        with self._lock:
+            return self._tick_locked()
+
+    def _tick_locked(self) -> Optional[str]:
         if self.state == self.IDLE:
             return None
 
@@ -148,15 +178,20 @@ class PickMachine:
         # а старая прошивка v2.0 вообще не знает команды pick.
         if time.time() - self._last_change > self.cfg.cycle_timeout_s:
             stuck = self.state
-            self.abort()
+            self._fail(f"таймаут на шаге {stuck}")
             return (f"[PICK] Таймаут {self.cfg.cycle_timeout_s:.0f} с на шаге "
                     f"{stuck} — цикл прерван. Если прошивка старая (v2.0), "
                     f"она не знает команду pick: прошей v3.0 или сними галочку "
                     f"«Цикл захвата на стороне Arduino».")
 
         if self.state == self.WAIT_FIRMWARE:
-            # прошивка сама отрабатывает цикл; ждём done по id
+            # прошивка сама отрабатывает цикл; ждём done по id — или ошибку по нему
             if not self.link.is_pending(self._cmd_id):
+                res = self.link.result(self._cmd_id)
+                if res:                                  # ошибка платы (PICK_UNREACHABLE, упор, перезагрузка…)
+                    cid = self.target_id
+                    self._fail(res)
+                    return f"[PICK] ID={cid}: плата отвергла цикл — {res}"
                 self._finish()
             return None
 
@@ -178,6 +213,19 @@ class PickMachine:
 
         if not self.link.ready.is_set():
             return None
+        if self._dwell_until and time.time() < self._dwell_until:
+            return None                              # выдержка после захвата/отпускания
+        self._dwell_until = 0.0
+        if self._step_cmd_id is not None:
+            res = self.link.result(self._step_cmd_id)
+            if res:                                      # плата отвергла ход / упор / перезагрузка / обрыв
+                cid = self.target_id
+                self._fail(res)
+                return f"[PICK] ID={cid}: цикл прерван — {res}"
+        if not self.link.state.synced:
+            cid = self.target_id
+            self._fail("синхронизация потеряна")
+            return f"[PICK] ID={cid}: цикл прерван — синхронизация потеряна"
 
         x, y = self.target or (0.0, 0.0)
         cfg = self.cfg
@@ -188,35 +236,73 @@ class PickMachine:
                 self._align_result = result if result else False
             self.aligner(x, y, done)
         elif self.state == self.WAIT_APPROACH:
-            self.link.move(x, y, cfg.z_pick)
+            self._move(x, y, cfg.z_pick)
             self._go(self.WAIT_LOWER)
         elif self.state == self.WAIT_LOWER:
             self._grab(True)
+            self._dwell_until = time.time() + self.GRIP_DWELL_S      # дать захвату сомкнуться / вакууму набраться
             self._go(self.WAIT_GRIP)
         elif self.state == self.WAIT_GRIP:
-            self.link.move(x, y, cfg.z_approach)
+            self._move(x, y, cfg.z_approach)
             self._go(self.WAIT_LIFT)
         elif self.state == self.WAIT_LIFT:
-            self.link.move(cfg.drop_x, cfg.drop_y, cfg.z_approach)
+            self._move(cfg.drop_x, cfg.drop_y, cfg.z_approach)
+            self._go(self.WAIT_DROP_DOWN if cfg.drop_z is not None else self.WAIT_DROP)
+        elif self.state == self.WAIT_DROP_DOWN:
+            self._move(cfg.drop_x, cfg.drop_y, float(cfg.drop_z))       # как в прошивке: опуститься в точке сброса
             self._go(self.WAIT_DROP)
         elif self.state == self.WAIT_DROP:
             self._grab(False)
+            self._dwell_until = time.time() + self.GRIP_DWELL_S
+            self._go(self.WAIT_DROP_UP if cfg.drop_z is not None else self.WAIT_RELEASE)
+        elif self.state == self.WAIT_DROP_UP:
+            self._move(cfg.drop_x, cfg.drop_y, cfg.z_approach)
             self._go(self.WAIT_RELEASE)
         elif self.state == self.WAIT_RELEASE:
             self._finish()
         return None
 
     def _finish(self) -> None:
+        cid = self.target_id
         self.state = self.IDLE
         self.target = None
         self.target_id = None
         self._cmd_id = None
+        self._dwell_until = 0.0
         self.cycles_done += 1
+        self.last_result = ""
+        if self.on_finish:
+            try: self.on_finish(cid, True, "")
+            except Exception: pass
 
-    def abort(self) -> None:
+    def _fail(self, error: str) -> None:
+        cid = self.target_id
         self.state = self.IDLE
         self.target = None
+        self.target_id = None
         self._cmd_id = None
+        self._dwell_until = 0.0
+        self.cycles_failed += 1
+        self.last_result = error
+        if self.on_finish:
+            try: self.on_finish(cid, False, error)
+            except Exception: pass
+
+    def abort(self, why: str = "прервано") -> None:
+        with self._lock:
+            if self.state == self.IDLE:
+                return
+            cid = self.target_id
+            self.state = self.IDLE
+            self.target = None
+            self.target_id = None
+            self._cmd_id = None
+            self._step_cmd_id = None
+            self._dwell_until = 0.0
+            self.last_result = why
+            if self.on_finish:
+                try: self.on_finish(cid, False, why)
+                except Exception: pass
 
 
 @dataclass
@@ -250,11 +336,13 @@ class AutoController:
         self.picked_ids: set[int] = set()
         self.sent_count = 0
         self._last_sent = 0.0
+        self.in_flight_id: Optional[int] = None
         self.last_message: str = ""
 
     def reset(self) -> None:
         self.picked_ids.clear()
         self.sent_count = 0
+        self.in_flight_id = None
 
     def in_workspace(self, x_mm: float, y_mm: float, z_mm: Optional[float] = None) -> bool:
         self.kinematics.update_limits(self.link.state)   # лимиты могли поменять на ходу
@@ -282,6 +370,8 @@ class AutoController:
                 continue
             if self.cfg.mode == "pick" and self.cfg.skip_picked and d.id in self.picked_ids:
                 continue
+            if d.id == getattr(self, "in_flight_id", None):
+                continue
             candidates.append(d)
         if not candidates:
             return None
@@ -291,11 +381,10 @@ class AutoController:
         """
         Один шаг автомата. Возвращает строку для лога, если что-то отправлено.
         """
-        if self.cfg.mode == "pick":
-            problem = self.picker.tick()
-            if problem:
-                self.last_message = problem
-                return problem
+        problem = self.picker.tick()                 # активный цикл обслуживаем всегда, не только в авто-режиме
+        if problem:
+            self.last_message = problem
+            return problem
 
         if self.cfg.mode == "off" or not self.link.connected:
             return None
@@ -312,7 +401,7 @@ class AutoController:
                 return None
             if not self.picker.start(target.x_mm, target.y_mm, target.id):
                 return None
-            self.picked_ids.add(target.id)
+            self.in_flight_id = target.id               # в picked_ids попадёт по подтверждённому результату (on_finish)
             self.sent_count += 1
             msg = (f"[PICK] ID={target.id}  ({target.x_mm:+.1f}, {target.y_mm:+.1f}) мм  "
                    f"conf={target.conf:.2f}")
@@ -328,7 +417,10 @@ class AutoController:
         target = self.choose(detections)
         if target is None:
             return None
-        self.link.move(target.x_mm, target.y_mm, self.picker.cfg.z_approach)
+        if self.picker.mover:
+            self.picker.mover(target.x_mm, target.y_mm, self.picker.cfg.z_approach)
+        else:
+            self.link.move(target.x_mm, target.y_mm, self.picker.cfg.z_approach)
         self._last_sent = now
         self.sent_count += 1
         msg = (f"[MOVE] → ({target.x_mm:+.1f}, {target.y_mm:+.1f}, "

@@ -65,9 +65,20 @@ class RobotApp:
         # автодоводка: держать печенье под инструментом и при попадании в центр опускаться
         self.hand_auto = {"on": False, "action": "descend", "state": "off", "gain": 1.0, "miss": None, "note": ""}
         self._hand_auto_stop = threading.Event()
+        # наведение по верхней камере: параллакс метки по высоте (px на мм Z) и состояние
+        self.top_servo = {"v_px_per_mm": None, "z_floor": None, "on": False, "state": "off", "note": "", "mark": None}
+        self._top_servo_stop = threading.Event()
+        # общая отмена всех фоновых движений (доводка, наведение, калибровка): ставится по СТОП/упору
+        self._motion_cancel = threading.Event()
+        # право на фоновую операцию с движением выдаётся атомарно, до старта потока
+        self._op_lock = threading.Lock()
+        self._op_name: Optional[str] = None
+        self.segment_mm = 50.0                 # длинные ходы режем на отрезки (провисание по Z ≤ 0.7 мм)
         self.params_path = Path(__file__).resolve().parent.parent / "pick_params.json"
         self._load_params()
         self.picker.aligner = self._hand_aligner
+        self.picker.on_finish = self._on_pick_finish
+        self.picker.mover = lambda x, y, z: self.link.move_segmented(x, y, z, self.segment_mm, check=self._check_point)
 
         self._clients: list[queue.Queue] = []
         self._clients_lock = threading.Lock()
@@ -83,9 +94,6 @@ class RobotApp:
         self._jpeg: Optional[bytes] = None
         self._raw_jpeg: Optional[bytes] = None
         self._raw_frame = None                 # последний сырой кадр верхней камеры (ndarray)
-        # наведение по верхней камере: параллакс метки по высоте (px на мм Z) и состояние
-        self.top_servo = {"v_px_per_mm": None, "z_floor": None, "on": False, "state": "off", "note": "", "mark": None}
-        self._top_servo_stop = threading.Event()
         self._dets: list = []
         self._fps = 0.0
         self._last_vision_emit = 0.0
@@ -100,6 +108,9 @@ class RobotApp:
         self._cal_pending_z: Optional[float] = None
         self.cal_quick_gear: Optional[float] = None
         self.follow = False
+        self._bg_stop = threading.Event()
+        self._pick_thread = threading.Thread(target=self._pick_ticker, daemon=True, name="pick-ticker")
+        self._pick_thread.start()
         self._follow_thread = threading.Thread(target=self._follow_loop, daemon=True)
         self._follow_thread.start()
         # авто-принятие позы: плечи сдвинули рукой при отпущенных моторах
@@ -128,7 +139,12 @@ class RobotApp:
             try:
                 q.put_nowait((kind, data))
             except queue.Full:
-                pass                      # клиент не успевает — старое ему не нужно
+                # клиент не успевает: выбрасываем самое старое, свежее важнее
+                try:
+                    q.get_nowait()
+                    q.put_nowait((kind, data))
+                except (queue.Empty, queue.Full):
+                    pass
 
     def toast(self, text: str, kind: str = "") -> None:
         self.emit("toast", {"text": text, "kind": kind})
@@ -148,9 +164,19 @@ class RobotApp:
             self._log("er", f"Плата: {msg['error']}" + (f" (id {msg['id']})" if "id" in msg else ""))
             if msg["error"] == "NEED_SETPOS":
                 self.toast("Плата ждёт SetPos — координатные команды отклоняются", "warn")
+            elif msg["error"] == "MOVE_TIMEOUT":
+                self.toast("Драйверы не подтвердили ход: плата остановилась, очередь очищена, нужен SetPos", "crit")
+                self._abort_automation("ход не подтверждён драйверами")
             elif msg["error"] == "BAD_LIMITS":
                 self.toast("Плата не приняла границы: X/Y 1…1500, каждая Z-граница 50…2500, угол мин < макс", "crit")
         ev = msg.get("event")
+        if msg.get("status") == "ready":
+            if time.time() - getattr(self.link, "connected_at", 0.0) < 6.0:
+                self._log("ap", f"Плата загрузилась после открытия порта (сброс: {msg.get('reset', '?')})")
+            else:
+                self._log("wa", f"Плата перезагрузилась (причина: {msg.get('reset', '?')}) — синхронизация потеряна, нужен SetPos")
+                self.toast("Плата перезагрузилась: позиция потеряна, нужен SetPos", "crit")
+                self._abort_automation("перезагрузка платы")
         if ev == "stall":
             st = self.link.state
             self._log("er", f"УПОР: {st.last_stall}. Плата остановила моторы и отводит плечи вверх на {msg.get('retract_deg', '?')}°; синхронизация сброшена")
@@ -194,7 +220,7 @@ class RobotApp:
             self.link.setpos(0.0, 0.0, z, wait=0)
             self.toast(f"Калибровка записана в плату, SetPos на z={z:.1f}", "ok")
             self.emit("cal", self._cal_json())
-        if status in ("raw_moving", "test_done", "stopped"):
+        if status in ("raw_moving", "test_start", "test_done", "stopped"):
             self.toast("Синхронизация сброшена — нужен SetPos", "warn")
         if status == "verify":
             if self.link.state.synced:
@@ -434,9 +460,14 @@ class RobotApp:
                 raise CommandError("Камера платформы не откалибрована — нажми «калибровать»")
             if self.hand_auto["on"]:
                 return self._hand_json()
+            th = getattr(self, "_hand_auto_thread", None)
+            if th is not None and th.is_alive():
+                raise CommandError("Автодоводка ещё останавливается — подожди секунду")
             self._hand_auto_stop.clear()
+            self._motion_cancel.clear()
             self.hand_auto.update(on=True, state="search", gain=1.0, miss=None, note="")
-            threading.Thread(target=self._hand_auto_loop, daemon=True, name="hand-auto").start()
+            self._hand_auto_thread = threading.Thread(target=self._hand_auto_loop, daemon=True, name="hand-auto")
+            self._hand_auto_thread.start()
             self._log("ap", f"Автодоводка включена: после центра — {action}")
         else:
             self._hand_auto_stop.set()
@@ -459,7 +490,7 @@ class RobotApp:
             A["state"] = st; A["note"] = note
             self.emit("vision", self._vision_json())
         try:
-            while not stop.is_set():
+            while not stop.is_set() and not self._cancelled():
                 st = self.link.state
                 if not self.link.connected or not st.synced or self.picker.is_busy() or h.busy or not h.on:
                     stop.wait(0.5); continue
@@ -469,7 +500,9 @@ class RobotApp:
                 if A["state"] == "down":
                     # стоим внизу: ждём, пока печенье заберут / мода выключится / прошло 4 с при действии descend
                     if A["action"] == "descend" and down_since and time.time() - down_since > 4.0:
-                        self.link.move(st.x, st.y, z_top, wait=True, timeout=20)
+                        if stop.is_set() or self._cancelled(): break
+                        if not self.link.move(st.x, st.y, z_top, wait=True, timeout=20):
+                            raise CommandError("робот не подтвердил подъём")
                         set_state("search", "поднялся, жду печенье"); centered = 0; prev = None
                         # ждём, пока это печенье уйдёт из-под камеры (иначе будем опускаться на него снова)
                         t0 = time.time()
@@ -485,7 +518,10 @@ class RobotApp:
                     centered = 0; prev = None
                     set_state("search", "печенья под камерой нет"); stop.wait(0.5); continue
                 if abs(st.z - z_top) > 2:
-                    self.link.move(st.x, st.y, z_top, wait=True, timeout=20); prev = None; continue
+                    if stop.is_set() or self._cancelled(): break
+                    if not self.link.move(st.x, st.y, z_top, wait=True, timeout=20):
+                        raise CommandError("робот не подтвердил подъём")
+                    prev = None; continue
                 dx, dy = info["dx_mm"], info["dy_mm"]; miss = (dx * dx + dy * dy) ** 0.5
                 A["miss"] = round(miss, 1)
                 if prev is not None:
@@ -508,7 +544,9 @@ class RobotApp:
                         stop.wait(0.5); continue
                     if A["action"] == "descend":
                         set_state("down", f"спуск на z {self.pick_cfg.z_pick:.0f}")
-                        self.link.move(st.x, st.y, float(self.pick_cfg.z_pick), wait=True, timeout=20)
+                        if stop.is_set() or self._cancelled(): break
+                        if not self.link.move(st.x, st.y, float(self.pick_cfg.z_pick), wait=True, timeout=20):
+                            raise CommandError("робот не подтвердил спуск")
                         down_since = time.time(); self._log("ap", f"Автодоводка: центр, спуск в ({st.x:+.1f}, {st.y:+.1f})")
                         continue
                     if A["action"] == "pick":
@@ -523,7 +561,9 @@ class RobotApp:
                 sx, sy = dx * step, dy * step
                 set_state("align", f"промах {miss:.1f} мм, сдвиг ({sx:+.1f}, {sy:+.1f}), усиление {k:.2f}")
                 prev = {"dx": dx, "dy": dy, "step": (sx, sy)}
-                self.link.move(st.x + sx, st.y + sy, z_top, wait=True, timeout=20)
+                if stop.is_set() or self._cancelled(): break
+                if not self.link.move(st.x + sx, st.y + sy, z_top, wait=True, timeout=20):
+                    raise CommandError("робот не подтвердил сдвиг")
         except Exception as exc:
             self._log("er", f"Автодоводка: {exc}")
         finally:
@@ -568,6 +608,8 @@ class RobotApp:
             step = min(miss * gain, 30.0) / miss
             sx, sy = dx * step, dy * step
             prev = {"dx": dx, "dy": dy, "step": (sx, sy)}
+            if self._cancelled():
+                self._log("wa", "Доводка отменена"); return None
             x, y = x + sx, y + sy
             if not self.link.move(x, y, z, wait=True, timeout=15):
                 raise CommandError("Робот не подтвердил сдвиг доводки")
@@ -588,7 +630,10 @@ class RobotApp:
                 self.hand.busy = None
                 self.emit("vision", self._vision_json())
             done(res)
-        threading.Thread(target=worker, daemon=True, name="hand-align").start()
+        try:
+            threading.Thread(target=worker, daemon=True, name="hand-align").start()
+        except BaseException:
+            self.hand.busy = None; self._end_op(); raise
 
     def cmd_hand_start(self, a: dict) -> dict:
         cam = int(self._num(a, "camera", self.hand_cfg["camera"]))
@@ -635,14 +680,20 @@ class RobotApp:
             raise CommandError("Сначала включи камеру платформы")
         if self.link.state.moving or self.picker.is_busy() or self.hand.busy:
             raise CommandError("Робот занят — дождись остановки")
+        self._begin_op("калибровка камеры платформы")
         st = self.link.state
         x0, y0, z0 = st.x, st.y, st.z
         step = float(self.hand_cfg["step_mm"])
+        cur = [x0, y0]
         def move_rel(dx, dy):
-            if not self.link.move(x0 + dx, y0 + dy, z0, wait=True, timeout=15):
+            # относительно ТЕКУЩЕЙ точки: +D, потом −D возвращает в исходную (формула калибровки это предполагает)
+            if self._cancelled():
+                raise RuntimeError("отменено")
+            cur[0] += dx; cur[1] += dy
+            if not self.link.move(cur[0], cur[1], z0, wait=True, timeout=15):
                 raise RuntimeError("робот не подтвердил сдвиг")
+        self.hand.busy = "cal"
         def worker():
-            self.hand.busy = "cal"
             try:
                 d = self.hand.calibrate(move_rel, step, z0)
                 self.toast(f"Камера платформы: {d['px_per_mm']} px/мм, поворот {d['angle_deg']:+.0f}°" + (", зеркально" if d["mirrored"] else "") + f", z={d['z_cal']:.0f}", "ok")
@@ -652,12 +703,17 @@ class RobotApp:
                 self._log("er", f"Калибровка камеры платформы: {exc}")
             finally:
                 try:
-                    self.link.move(x0, y0, z0, wait=True, timeout=15)
+                    if not self._cancelled():
+                        self.link.move(x0, y0, z0, wait=True, timeout=15)
                 except Exception:
                     pass
                 self.hand.busy = None
+                self._end_op()
                 self.emit("vision", self._vision_json())
-        threading.Thread(target=worker, daemon=True, name="hand-cal").start()
+        try:
+            threading.Thread(target=worker, daemon=True, name="hand-cal").start()
+        except BaseException:
+            self.hand.busy = None; self._end_op(); raise
         self.emit("vision", self._vision_json())
         return {"started": True}
 
@@ -667,10 +723,11 @@ class RobotApp:
             raise CommandError("Сначала включи камеру платформы")
         if self.link.state.moving or self.picker.is_busy() or self.hand.busy:
             raise CommandError("Робот занят — дождись остановки")
+        self._begin_op("доводка по камере платформы")
         st = self.link.state
         x0, y0, z0 = st.x, st.y, st.z
+        self.hand.busy = "align"
         def worker():
-            self.hand.busy = "align"
             try:
                 res = self._hand_align_run(x0, y0, z0)
                 if res is None:
@@ -682,6 +739,7 @@ class RobotApp:
                 self._log("er", f"Доводка: {exc}")
             finally:
                 self.hand.busy = None
+                self._end_op()
                 self.emit("vision", self._vision_json())
         threading.Thread(target=worker, daemon=True, name="hand-align").start()
         self.emit("vision", self._vision_json())
@@ -808,31 +866,37 @@ class RobotApp:
         x, y, z = self._num(a, "x", 0), self._num(a, "y", 0), self._num(a, "z", self.link.state.z_home)
         self._check_point(x, y, z)
         self.link.setpos(x, y, z, wait=0)
+        self._motion_cancel.clear()               # новая синхронизация — старая отмена не действует
         return {}
 
     def cmd_move(self, a: dict) -> dict:
         self._require_synced()
+        self._require_free()
         x, y, z = self._num(a, "x"), self._num(a, "y"), self._num(a, "z")
         self._check_point(x, y, z)
-        return {"id": self.link.move(x, y, z)}
+        return {"id": self._move_segmented(x, y, z)}
 
     def cmd_nudge(self, a: dict) -> dict:
         self._require_synced()
+        self._require_free()
         st = self.link.state
         dx, dy, dz = self._num(a, "dx", 0), self._num(a, "dy", 0), self._num(a, "dz", 0)
         self._check_point(st.x + dx, st.y + dy, st.z + dz)
+        if not st.moving and st.queue == 0:
+            return {"id": self._move_segmented(st.x + dx, st.y + dy, st.z + dz)}
         return {"id": self.link.nudge(dx, dy, dz)}
 
     def cmd_home(self, a: dict) -> dict:
         self._require_synced()
-        return {"id": self.link.home()}
+        self._require_free()
+        st = self.link.state
+        return {"id": self._move_segmented(0.0, 0.0, float(st.z_home))}
 
     def cmd_stop(self, a: dict) -> dict:
-        self.auto_cfg.mode = "off"
-        self.picker.abort()
+        self._abort_automation("СТОП")          # авто-режим, цикл захвата, автодоводка, наведение, калибровки
         if self.link.connected:
             self.link.stop()
-        self._log("wa", "СТОП: очередь очищена, авто-режим выключен")
+        self._log("wa", "СТОП: очередь очищена, вся автоматика выключена")
         self._emit_state()
         return {}
 
@@ -919,13 +983,14 @@ class RobotApp:
         return {}
 
     def _abort_automation(self, why: str) -> None:
-        """После упора/рассинхрона никакая автоматика продолжать не должна."""
+        """После СТОП/упора/рассинхрона/перезагрузки никакая автоматика продолжать не должна."""
+        self._motion_cancel.set()
         try:
             if self.auto_cfg.mode != "off":
                 self.auto_cfg.mode = "off"
                 self._log("ap", f"Авто-режим выключен: {why}")
             if self.picker.is_busy():
-                self.picker.abort()
+                self.picker.abort(why)
                 self._log("ap", f"Цикл захвата прерван: {why}")
             if self.hand_auto.get("on"):
                 self._hand_auto_stop.set()
@@ -935,6 +1000,24 @@ class RobotApp:
         except Exception:
             pass
         self.emit("state", self._state_json())
+
+    def _begin_op(self, name: str) -> None:
+        """Взять право на фоновую операцию с движением; вторая одновременно — отказ."""
+        with self._op_lock:
+            st = self.link.state
+            if self._op_name:
+                raise CommandError(f"Робот занят: идёт {self._op_name}")
+            if st.moving or self.picker.is_busy() or self.hand.busy or self.hand_auto.get("on") or self.top_servo.get("on"):
+                raise CommandError("Робот занят — дождись остановки")
+            self._motion_cancel.clear()
+            self._op_name = name
+
+    def _end_op(self) -> None:
+        with self._op_lock:
+            self._op_name = None
+
+    def _cancelled(self) -> bool:
+        return self._motion_cancel.is_set()
 
     def cmd_guard(self, a: dict) -> dict:
         """Сторож упора в прошивке 3.5."""
@@ -1147,6 +1230,7 @@ class RobotApp:
         self.vision_cfg = cfg
         self.vision_starting = True
         self.vision_error = None
+        self._cv_stop.clear()
         self.emit("vision", self._vision_json())
 
         def worker():
@@ -1162,10 +1246,16 @@ class RobotApp:
                 self.toast("Зрение не запустилось: " + str(exc).split("\n")[0], "crit")
                 self.emit("vision", self._vision_json())
                 return
+            if self._cv_stop.is_set():                    # пока грузили модель, нажали «стоп»
+                try: engine.close()
+                except Exception: pass
+                self.vision_starting = False
+                self._log("ap", "Зрение: запуск отменён")
+                self.emit("vision", self._vision_json())
+                return
             engine.set_robot_map(self.cam_cal.map_matrix())
             self.engine = engine
             self.vision_starting = False
-            self._cv_stop.clear()
             self._cv_thread = threading.Thread(target=self._cv_loop, daemon=True)
             self._cv_thread.start()
             if engine.device_warning:
@@ -1196,14 +1286,15 @@ class RobotApp:
 
     def _stop_vision_auto(self) -> None:
         self.auto_cfg.mode = "off"
-        self.picker.abort()
         self._cv_stop.set()
-        if self._cv_thread and self._cv_thread.is_alive():
-            self._cv_thread.join(timeout=1.5)
+        th = self._cv_thread
+        if th and th.is_alive():
+            th.join(timeout=3.0)
         self._cv_thread = None
-        if self.engine is not None:
-            self.engine.close()
-            self.engine = None
+        eng = self.engine
+        self.engine = None
+        if eng is not None and not (th and th.is_alive()):
+            eng.close()                                   # поток жив — закроет сам в finally _cv_loop
         with self._frame_lock:
             self._jpeg = None
             self._dets = []
@@ -1235,6 +1326,17 @@ class RobotApp:
         return {}
 
     def _cv_loop(self) -> None:
+        eng = self.engine
+        try:
+            self._cv_loop_body()
+        finally:
+            if self._cv_stop.is_set() and eng is not None:
+                if self.engine is eng:
+                    self.engine = None
+                try: eng.close()
+                except Exception: pass
+
+    def _cv_loop_body(self) -> None:
         misses = 0
         mode_text = {"off": "VIEW ONLY", "move": "MOVE-ONLY", "pick": "PICK-AND-PLACE"}
         while not self._cv_stop.is_set() and self.engine is not None:
@@ -1348,21 +1450,23 @@ class RobotApp:
         self._require_synced()
         if not self._cv_alive():
             raise CommandError("Зрение не запущено")
-        st = self.link.state
-        if st.moving or self.picker.is_busy():
-            raise CommandError("Робот занят — дождись остановки")
         dz = float(self._num(a, "dz", 40.0))
-        if a.get("z_floor") not in (None, ""):
-            self.top_servo["z_floor"] = self._num(a, "z_floor")
+        z_floor = self._num(a, "z_floor") if a.get("z_floor") not in (None, "") else None
+        self._begin_op("замер параллакса")
+        st = self.link.state
+        if z_floor is not None:
+            self.top_servo["z_floor"] = z_floor
         x0, y0, z0 = st.x, st.y, st.z
+        self.top_servo.update(on=True, state="parallax", note="замер параллакса")
         def worker():
-            self.top_servo.update(on=True, state="parallax", note="замер параллакса")
             try:
                 time.sleep(1.0)
                 p0 = self._mark_px()
                 if p0 is None: raise CommandError("метка платформы не видна")
+                if self._cancelled(): raise CommandError("отменено")
                 if not self.link.move(x0, y0, z0 - dz, wait=True, timeout=60): raise CommandError("робот не подтвердил подъём")
                 time.sleep(1.2); p1 = self._mark_px(near=p0)
+                if self._cancelled(): raise CommandError("отменено")
                 if not self.link.move(x0, y0, z0, wait=True, timeout=60): raise CommandError("робот не подтвердил возврат")
                 if p1 is None: raise CommandError("метка платформы не видна после подъёма")
                 v = ((p1[0] - p0[0]) / (-dz), (p1[1] - p0[1]) / (-dz))     # px на мм увеличения Z (вниз)
@@ -1374,8 +1478,12 @@ class RobotApp:
                 self._log("er", f"Параллакс: {exc}"); self.toast(f"Параллакс: {exc}", "crit")
             finally:
                 self.top_servo.update(on=False, state="off", note="")
+                self._end_op()
                 self.emit("vision", self._vision_json())
-        threading.Thread(target=worker, daemon=True, name="top-parallax").start()
+        try:
+            threading.Thread(target=worker, daemon=True, name="top-parallax").start()
+        except BaseException:
+            self.top_servo.update(on=False, state="off", note=""); self._end_op(); raise
         return {"started": True}
 
     def cmd_top_align(self, a: dict) -> dict:
@@ -1385,15 +1493,14 @@ class RobotApp:
             raise CommandError("Зрение не запущено")
         d = self._det_by_id(a)
         st = self.link.state
-        if st.moving or self.picker.is_busy() or self.top_servo["on"]:
-            raise CommandError("Робот занят — дождись остановки")
         z = float(self._num(a, "z", st.z))
-        self._check_point(st.x, st.y, z)
-        det_id = d.id
         tol_px = float(self._num(a, "tol_px", 3.0)); max_iter = int(self._num(a, "max_iter", 6))
+        self._check_point(st.x, st.y, z)
+        self._begin_op("наведение по верхней камере")
+        det_id = d.id
         self._top_servo_stop.clear()
+        self.top_servo.update(on=True, state="align", note=f"ID {det_id}")
         def worker():
-            self.top_servo.update(on=True, state="align", note=f"ID {det_id}")
             try:
                 res = self._top_align_run(det_id, z, tol_px, max_iter)
                 if res is None:
@@ -1404,8 +1511,12 @@ class RobotApp:
                 self._log("er", f"Наведение: {exc}"); self.toast(f"Наведение: {exc}", "crit")
             finally:
                 self.top_servo.update(on=False, state="off", note="")
+                self._end_op()
                 self.emit("vision", self._vision_json())
-        threading.Thread(target=worker, daemon=True, name="top-align").start()
+        try:
+            threading.Thread(target=worker, daemon=True, name="top-align").start()
+        except BaseException:
+            self.top_servo.update(on=False, state="off", note=""); self._end_op(); raise
         return {"started": True}
 
     def _top_align_run(self, det_id: int, z: float, tol_px: float, max_iter: int):
@@ -1424,7 +1535,7 @@ class RobotApp:
         x, y = st.x, st.y
         near = None; best = None
         for it in range(max_iter + 1):
-            if self._top_servo_stop.is_set():
+            if self._top_servo_stop.is_set() or self._cancelled():
                 return best
             time.sleep(1.2 if it else 0.6)
             det = next((d for d in self._dets if d.id == det_id), None)
@@ -1453,6 +1564,8 @@ class RobotApp:
                 k *= 25.0 / n
             x, y = x + dx * k, y + dy * k
             self._check_point(x, y, z)
+            if self._top_servo_stop.is_set() or self._cancelled():
+                return best
             if not self.link.move(x, y, z, wait=True, timeout=60):
                 raise CommandError("робот не подтвердил сдвиг")
         return best
@@ -1461,27 +1574,51 @@ class RobotApp:
         self._top_servo_stop.set()
         return {}
 
+    # ---------- длинные ходы: отрезки по segment_mm (прошивка ведёт прямую в углах моторов, не в XYZ)
+    def _move_segmented(self, x: float, y: float, z: float) -> Optional[int]:
+        """Ход к точке с нарезкой длинных ходов (см. DeltaLink.move_segmented)."""
+        return self.link.move_segmented(x, y, z, float(self.segment_mm or 0), check=self._check_point)
+
+    def _require_free(self) -> None:
+        """Ручной ход во время цикла захвата или доводки вклинился бы в их очередь."""
+        if self.picker.is_busy():
+            raise CommandError("Идёт цикл захвата — сначала СТОП")
+        if self.hand.busy or self._op_name or self.hand_auto.get("on") or self.top_servo.get("on"):
+            raise CommandError(f"Идёт {self._op_name or 'автоматика'} — сначала СТОП")
+
     # ---------- авто-режим и параметры захвата
     def cmd_pick_params(self, a: dict) -> dict:
+        # правим копию; в рабочий конфиг — только целиком и только после проверки
+        new = dataclasses.replace(self.pick_cfg)
         for key in ("z_approach", "z_pick", "drop_x", "drop_y"):
             if a.get(key) not in (None, ""):
-                setattr(self.pick_cfg, key, self._num(a, key))
-        if a.get("drop_z") not in (None, ""):
-            self.pick_cfg.drop_z = self._num(a, "drop_z")
+                setattr(new, key, self._num(a, key))
+        if "drop_z" in a:
+            new.drop_z = self._num(a, "drop_z") if a.get("drop_z") not in (None, "") else None
         if "use_vacuum" in a:
-            self.pick_cfg.use_vacuum = bool(a["use_vacuum"])
+            new.use_vacuum = bool(a["use_vacuum"])
         if "firmware_cycle" in a:
-            self.pick_cfg.firmware_cycle = bool(a["firmware_cycle"])
+            new.firmware_cycle = bool(a["firmware_cycle"])
         if "align_before_pick" in a:
-            self.pick_cfg.align_before_pick = bool(a["align_before_pick"])
-        if a.get("xy_limit") not in (None, ""):
-            self.auto_cfg.xy_limit_mm = self._num(a, "xy_limit")
-        if a.get("min_conf") not in (None, ""):
-            self.auto_cfg.min_conf = self._num(a, "min_conf")
-        st = self.link.state
-        problem = self.pick_cfg.validate(*self._zrange())
+            new.align_before_pick = bool(a["align_before_pick"])
+        xy_limit = self._num(a, "xy_limit") if a.get("xy_limit") not in (None, "") else None
+        min_conf = self._num(a, "min_conf") if a.get("min_conf") not in (None, "") else None
+        if xy_limit is not None and not (10 <= xy_limit <= 2000):
+            raise CommandError("Предел XY: 10 … 2000 мм")
+        if min_conf is not None and not (0 <= min_conf <= 1):
+            raise CommandError("Мин. conf: 0 … 1")
+        problem = new.validate(*self._zrange())
         if problem:
             raise CommandError(problem)
+        if self.picker.is_busy():
+            self._log("wa", "Параметры захвата применены во время цикла: оставшиеся шаги пойдут по новым значениям")
+        for f in dataclasses.fields(new):
+            setattr(self.pick_cfg, f.name, getattr(new, f.name))
+        if xy_limit is not None:
+            self.auto_cfg.xy_limit_mm = xy_limit
+        if min_conf is not None:
+            self.auto_cfg.min_conf = min_conf
+        st = self.link.state
         self._save_params()
         return {"pick": dataclasses.asdict(self.pick_cfg),
                 "auto": {"xy_limit": self.auto_cfg.xy_limit_mm, "min_conf": self.auto_cfg.min_conf}}
@@ -1497,6 +1634,8 @@ class RobotApp:
             problem = self.pick_cfg.validate(*self._zrange())
             if problem:
                 raise CommandError(problem)
+        if mode != "off":
+            self._motion_cancel.clear()
         self.auto_cfg.mode = mode
         self.auto.reset()
         self._log("ap", f"Авто-режим: {mode}")
@@ -1588,10 +1727,11 @@ class RobotApp:
 
     def cmd_det_move(self, a: dict) -> dict:
         self._require_synced()
+        self._require_free()
         d = self._det_by_id(a)
         if not self.auto.in_workspace(d.x_mm, d.y_mm):
             raise CommandError(f"({d.x_mm:+.1f}, {d.y_mm:+.1f}) мм вне предела ±{self.auto_cfg.xy_limit_mm:.0f}")
-        self.link.move(d.x_mm, d.y_mm, self.pick_cfg.z_approach)
+        self._move_segmented(d.x_mm, d.y_mm, self.pick_cfg.z_approach)
         self._log("ap", f"[MOVE] ID={d.id} → ({d.x_mm:+.1f}, {d.y_mm:+.1f})")
         return {}
 
@@ -1603,6 +1743,7 @@ class RobotApp:
             raise CommandError(problem)
         if self.picker.is_busy():
             raise CommandError("Предыдущий цикл захвата ещё не завершён")
+        self._motion_cancel.clear()
         if not self.picker.start(d.x_mm, d.y_mm, d.id):
             raise CommandError("Команда захвата не ушла")
         self.auto.picked_ids.add(d.id)
@@ -1611,13 +1752,42 @@ class RobotApp:
 
     # ---------- фон: слежение за энкодерами
     def _follow_loop(self) -> None:
-        while True:
-            time.sleep(FOLLOW_PERIOD)
+        while not self._bg_stop.wait(FOLLOW_PERIOD):
             if self.follow and self.link.connected and not self.link.state.moving:
                 self.link.request_drivers()
 
+    def _pick_ticker(self) -> None:
+        """Активный цикл захвата обслуживается всегда — не только в авто-режиме и не только по кадрам."""
+        while not self._bg_stop.wait(0.1):
+            try:
+                if self.picker.is_busy():
+                    msg = self.picker.tick()
+                    if msg:
+                        self._log("ap", msg)
+                        self._emit_state()
+            except Exception as exc:
+                self._log("er", f"Цикл захвата: {exc}")
+                self.picker.abort()
+
+    def _on_pick_finish(self, cookie_id, ok: bool, error: str) -> None:
+        """Результат цикла: в «взятые» попадают только подтверждённые."""
+        self.auto.in_flight_id = None
+        if ok and cookie_id is not None:
+            self.auto.picked_ids.add(cookie_id)
+            self._log("ap", f"[PICK] ID={cookie_id}: цикл завершён")
+        elif not ok:
+            self._log("er", f"[PICK] ID={cookie_id}: цикл не выполнен — {error}")
+            self.toast(f"Захват ID {cookie_id} не выполнен: {error}", "crit")
+        self._emit_state()
+
     def shutdown(self) -> None:
+        self._abort_automation("выход")
+        self._bg_stop.set()
         self._stop_vision_auto()
+        try:
+            self.hand.stop()
+        except Exception:
+            pass
         if self.link.connected:
             try:
                 self.link.stop()

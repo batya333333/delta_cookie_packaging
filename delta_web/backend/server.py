@@ -82,8 +82,7 @@ class Handler(BaseHTTPRequestHandler):
             jpeg = (self.app.latest_jpeg() if path == "/frame.jpg" else
                     self.app.latest_raw_jpeg() if path == "/raw.jpg" else self.app.hand.latest_jpeg())
             if jpeg is None:
-                self.send_error(503, "нет кадра")
-                return
+                return self._json(503, {"error": "нет кадра"})
             self.send_response(200)
             self.send_header("Content-Type", "image/jpeg")
             self.send_header("Content-Length", str(len(jpeg)))
@@ -98,13 +97,32 @@ class Handler(BaseHTTPRequestHandler):
         if path != "/api/cmd":
             self.send_error(404)
             return
-        length = int(self.headers.get("Content-Length") or 0)
+        # Защита от чужих страниц (CSRF): команда роботу — только с нашей же страницы.
+        # Браузер ставит Origin на все POST; curl/скрипты его не шлют — им можно.
+        origin = self.headers.get("Origin")
+        if origin:
+            host = self.headers.get("Host", "")
+            if not (origin.endswith("://" + host) or origin.endswith("://localhost:" + host.split(":")[-1])):
+                return self._json(403, {"error": "Команда с чужой страницы отклонена"})
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype and ctype != "application/json":
+            return self._json(415, {"error": "Ожидается Content-Type: application/json"})
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return self._json(400, {"error": "Некорректный Content-Length"})
+        if length < 0 or length > 1_000_000:
+            return self._json(413, {"error": "Слишком большой запрос"})
         try:
             payload = json.loads(self.rfile.read(length) or b"{}")
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeDecodeError):
             return self._json(400, {"error": "Некорректный JSON"})
+        if not isinstance(payload, dict):
+            return self._json(400, {"error": "Ожидается JSON-объект {action, args}"})
         action = str(payload.get("action", ""))
         args = payload.get("args") or {}
+        if not isinstance(args, dict):
+            return self._json(400, {"error": "args должен быть объектом"})
         try:
             result = self.app.handle(action, args)
         except CommandError as exc:

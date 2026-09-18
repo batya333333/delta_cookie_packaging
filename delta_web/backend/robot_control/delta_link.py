@@ -158,6 +158,9 @@ class _Pending:
     error: Optional[str] = None
 
 
+RESULTS_KEEP = 64        # сколько последних результатов команд помнить (id → "" или текст ошибки)
+
+
 class DeltaLink:
     """
     Асинхронный JSON-канал к прошивке дельта-робота.
@@ -189,6 +192,9 @@ class DeltaLink:
         self._stop_evt = threading.Event()
         self._reader: Optional[threading.Thread] = None
         self._pending: dict[int, _Pending] = {}
+        self._results: dict = {}          # id → '' (успех) | текст ошибки; последние RESULTS_KEEP
+        self._sim_gen = 0                 # поколение симулятора: stop/disconnect отменяют отложенные ответы
+        self.connected_at = 0.0
         self._next_id = 1
         self._id_lock = threading.Lock()
 
@@ -214,6 +220,8 @@ class DeltaLink:
         return list_serial_ports()
 
     def connect(self, port: Optional[str] = None, baud: int = BAUDRATE) -> bool:
+        self.last_error = None
+        self.connected_at = time.time()
         """
         Подключается к плате. port=None → автопоиск.
         Возвращает True при успехе. Исключения наружу не летят —
@@ -266,6 +274,8 @@ class DeltaLink:
         return True
 
     def connect_simulated(self) -> bool:
+        self.last_error = None
+        self.connected_at = time.time()
         """
         Оффлайн-режим: команды не уходят в порт, но состояние обновляется,
         а на move приходит эмулированный done. Нужен, чтобы прогонять GUI
@@ -302,9 +312,8 @@ class DeltaLink:
         st.queue = 0
         st.firmware = ""
         self.ready.set()
-        for pending in self._pending.values():
-            pending.event.set()
-        self._pending.clear()
+        self._sim_gen += 1                       # отложенные ответы симулятора больше не нужны
+        self._fail_pending("DISCONNECTED")
 
     # Совместимость со старым кодом
     close = disconnect
@@ -436,6 +445,7 @@ class DeltaLink:
                 self.ready.set()
 
         elif status == "position_synced":
+            self.last_error = None
             st.synced = True
             st.moving = False
             self.ready.set()
@@ -450,6 +460,14 @@ class DeltaLink:
                 st.moving = False
                 st.synced = False
                 st.queue = 0
+                self._fail_pending("STOPPED")
+            if status == "ready":
+                # плата перезагрузилась (watchdog, питание, прошивка): её позиция — по умолчанию, не наша
+                st.moving = False
+                st.synced = False
+                st.queue = 0
+                self.last_error = "REBOOT"
+                self._fail_pending("REBOOT")
             if status == "vacuum":
                 st.vacuum = bool(msg.get("on", st.vacuum))
             self.ready.set()
@@ -524,10 +542,7 @@ class DeltaLink:
                              else f"валы сдвинулись в покое: мотор {msg.get('motor', '?')}, {float(msg.get('err_pulses', 0) or 0):.0f} имп")
             self.last_error = "STALL" if event == "stall" else "DESYNC"
             self.ready.set()
-            for pending in list(self._pending.values()):
-                pending.error = self.last_error
-                pending.event.set()
-            self._pending.clear()
+            self._fail_pending(self.last_error)
         elif event == "stall_done":
             st.moving = False
             st.synced = False
@@ -536,6 +551,11 @@ class DeltaLink:
         if error:
             self.last_error = str(error)
             self.ready.set()
+            if error == "MOVE_TIMEOUT":
+                st.moving = False
+                st.synced = False
+                st.queue = 0
+                self._fail_pending("MOVE_TIMEOUT")
 
         # разбудить того, кто ждёт конкретный id
         if event == "done" or error:
@@ -551,6 +571,8 @@ class DeltaLink:
             if pending is not None:
                 pending.error = str(error) if error else None
                 pending.event.set()
+            if msg_id is not None:
+                self._remember(int(msg_id), str(error) if error else None)
 
         if changed and self.on_state:
             try:
@@ -626,19 +648,43 @@ class DeltaLink:
         """True, пока команда с этим id не подтверждена и не завершилась ошибкой."""
         return cmd_id is not None and cmd_id in self._pending
 
+    def result(self, cmd_id: Optional[int]) -> Optional[str]:
+        """Итог команды: None — ещё в полёте или неизвестна; '' — успех; иначе текст ошибки."""
+        if cmd_id is None:
+            return None
+        return self._results.get(int(cmd_id))
+
+    def _remember(self, cmd_id: int, error: Optional[str]) -> None:
+        self._results[int(cmd_id)] = str(error) if error else ""
+        while len(self._results) > RESULTS_KEEP:
+            self._results.pop(next(iter(self._results)))
+
+    def _fail_pending(self, why: str) -> None:
+        """Все команды в полёте — с ошибкой (плата перезагрузилась, связь пропала, упор)."""
+        for cmd_id, pending in list(self._pending.items()):
+            pending.error = why
+            self._remember(cmd_id, why)
+            pending.event.set()
+        self._pending.clear()
+
     def wait_ready(self, timeout: float = 10.0) -> bool:
         return self.ready.wait(timeout=timeout)
 
     def wait_done(self, cmd_id: Optional[int], timeout: float = 20.0) -> bool:
-        """Дождаться {"event":"done","id":cmd_id}. False = таймаут или ошибка."""
+        """Дождаться {"event":"done","id":cmd_id}. False = таймаут, ошибка платы, упор, обрыв связи."""
         if cmd_id is None:
             return False
         pending = self._pending.get(cmd_id)
         if pending is None:
-            return True
+            res = self._results.get(int(cmd_id))
+            return res == ""                      # неизвестный id — не успех
         ok = pending.event.wait(timeout=timeout)
         self._pending.pop(cmd_id, None)
-        return ok and pending.error is None
+        if not ok:
+            self._remember(cmd_id, "TIMEOUT")
+            self.last_error = "TIMEOUT"
+            return False
+        return pending.error is None
 
     # ------------------------------------------------------------------
     # Команды протокола
@@ -666,7 +712,36 @@ class DeltaLink:
         if cmd_id is not None:
             self.ready.clear()
         if wait:
-            self.wait_done(cmd_id, timeout)
+            # None = не подтверждено (таймаут, ошибка платы, упор, обрыв связи) — вызывающий обязан остановиться
+            return cmd_id if self.wait_done(cmd_id, timeout) else None
+        return cmd_id
+
+    def move_segmented(self, x: float, y: float, z: float, seg_mm: float = 50.0,
+                       check=None, wait: bool = False, timeout: float = 60.0) -> Optional[int]:
+        """
+        Ход к точке; длиннее seg_mm по горизонтали — как path из отрезков: прошивка
+        ведёт прямую в углах моторов, и посередине длинного хода платформа провисает
+        (2.5 мм на 100 мм, 10 мм на 200). Число отрезков ограничено свободным местом
+        в очереди платы (при нехватке отрезки длиннее). check(x, y, z) — проверка точек.
+        """
+        st = self.state
+        dx, dy, dz = x - st.x, y - st.y, z - st.z
+        length = (dx * dx + dy * dy + dz * dz) ** 0.5
+        horiz = (dx * dx + dy * dy) ** 0.5
+        if seg_mm <= 0 or length <= seg_mm * 1.05 or horiz < 5.0 or st.queue > 0 or st.moving:
+            cmd_id = self.move(x, y, z)
+        else:
+            n = int(length // seg_mm) + 1
+            n_max = max(1, min(12, int(st.queue_size or 12) - 1))
+            if n > n_max:
+                n = n_max
+            pts = [(st.x + dx * k / n, st.y + dy * k / n, st.z + dz * k / n) for k in range(1, n + 1)]
+            if check is not None:
+                for px, py, pz in pts:
+                    check(px, py, pz)
+            cmd_id = self.path(pts)
+        if wait:
+            return cmd_id if self.wait_done(cmd_id, timeout) else None
         return cmd_id
 
     def path(self, points: Iterable[tuple[float, float, float]]) -> Optional[int]:
@@ -840,6 +915,7 @@ class DeltaLink:
         return self.send({"type": "clear"}, with_id=False)
 
     def stop(self) -> Optional[int]:
+        self._sim_gen += 1
         self.state.moving = False
         self.state.synced = False
         self.ready.set()
@@ -869,10 +945,14 @@ class DeltaLink:
         kind = msg.get("type", "")
         cmd_id = msg.get("id")
 
+        gen = self._sim_gen
+
         def reply(payload: dict, delay: float = 0.0) -> None:
             def fire():
                 if delay:
                     time.sleep(delay)
+                    if gen != self._sim_gen:         # был stop/disconnect — ответ устарел
+                        return
                 self._log("RX", json.dumps(payload, separators=(",", ":")))
                 self._apply_message(payload)
                 if self.on_message:

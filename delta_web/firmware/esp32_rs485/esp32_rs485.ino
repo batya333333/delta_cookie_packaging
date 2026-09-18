@@ -362,7 +362,7 @@ uint8_t drvSeen[4] = {0, 0, 0, 0};          // битовая маска: как
 // =======================================================
 // ОЧЕРЕДЬ ШАГОВ
 // =======================================================
-enum StepKind : uint8_t { STEP_MOVE = 0, STEP_GRIP = 1, STEP_VACUUM = 2, STEP_WAIT = 3 };
+enum StepKind : uint8_t { STEP_MOVE = 0, STEP_GRIP = 1, STEP_VACUUM = 2, STEP_WAIT = 3, STEP_RAW = 4 };
 
 struct Step {
   uint8_t kind;
@@ -584,7 +584,7 @@ void setup() {
     for (uint8_t a = 1; a <= 3; a++) { sendMksHold(a, driverHoldLevel); delay(BUS_GAP_MS); }
   }
 
-  Serial.print(F("{\"status\":\"ready\",\"fw\":\"" FW_VERSION "\",\"bus\":\"rs485\",\"mode\":\"queue\",\"reset\":\""));
+  Serial.print(F("{\"status\":\"ready\",\"synced\":false,\"fw\":\"" FW_VERSION "\",\"bus\":\"rs485\",\"mode\":\"queue\",\"reset\":\""));
   switch (esp_reset_reason()) {
     case ESP_RST_TASK_WDT: case ESP_RST_INT_WDT: case ESP_RST_WDT: Serial.print(F("wdt")); break;
     case ESP_RST_PANIC:    Serial.print(F("panic")); break;
@@ -1078,11 +1078,26 @@ void serviceMotion() {
   if (pendingMotors == 0) {
     finished = true;
   } else if ((int32_t)(now - moveDeadlineMs) >= 0) {
-    // Драйверы не подтвердили ни ответом, ни опросом — закрываем по времени,
-    // иначе хост зависнет. В done будет fb:"timer" — это сигнал разбираться.
-    finished = true;
-    lastFbSource = "timer";
+    // Драйверы не подтвердили ни ответом, ни опросом. Раньше ход закрывался как
+    // выполненный (fb:"timer") и очередь шла дальше вслепую — при потере связи
+    // с драйверами цикл захвата «отрабатывал» на месте. Теперь это отказ:
+    // стоп всем, очередь долой, позиция недостоверна — нужен setpos.
+    int16_t id = activeId;
+    for (uint8_t a = 1; a <= 3; a++) { sendMksEStop(a); delay(BUS_GAP_MS); }
+    queueClear();
+    isMoving = false;
+    settling = false;
+    fixing = false;
+    fixPass = 0;
     pendingMotors = 0;
+    positionSynced = false;
+    activeId = -1;
+    activeLast = false;
+    setVacuum(false);
+    Serial.print(F("{\"error\":\"MOVE_TIMEOUT\",\"synced\":false,\"moving\":false,\"q\":0"));
+    if (id >= 0) { Serial.print(F(",\"id\":")); Serial.print(id); }
+    Serial.println(F(",\"msg\":\"драйверы не подтвердили ход — стоп, очередь очищена, нужен setpos\"}"));
+    return;
   }
   if (!finished) return;
 
@@ -1591,6 +1606,13 @@ void setVacuum(bool on) {
 uint8_t queueFree() { return QUEUE_SIZE - qCount; }
 
 void queueClear() {
+  // Выброшенные шаги с id: хост ждёт по ним done — отдаём ошибку, чтобы не висел
+  int16_t lastId = -1;
+  for (uint8_t k = 0; k < qCount; k++) {
+    const Step& st = cmdQueue[(qHead + k) % QUEUE_SIZE];
+    if (st.id >= 0 && st.id != lastId) { emitError("QUEUE_CLEARED", st.id); lastId = st.id; }
+  }
+  if (waiting && activeId >= 0 && activeId != lastId) emitError("QUEUE_CLEARED", activeId);
   qHead = 0;
   qCount = 0;
   waiting = false;
@@ -1679,6 +1701,11 @@ void serviceQueue() {
     case STEP_WAIT:
       waiting = true;
       waitUntil = millis() + (uint32_t)s.param;
+      break;
+    case STEP_RAW:                       // прогон моторов (test): x,y,z = импульсы по моторам
+      rawMoveMixed((long)s.x, (long)s.y, (long)s.z);
+      activeId = s.id;
+      activeLast = s.last;
       break;
   }
 }
@@ -2127,16 +2154,18 @@ void processJsonCommand(const char* json) {
   }
 
   if (!strcmp(type, "test")) {
-    queueClear();
+    // Прогон моторов по очереди (без блокировки loop: стоп/сторож работают).
+    // Каждый мотор: +200 импульсов, пауза, −200, пауза. Последний шаг отдаёт done.
+    if (isMoving || settling || stallActive || qCount > 0 || waiting) { emitError("BUSY", -1); return; }
     Serial.println(F("{\"status\":\"test_start\"}"));
     for (uint8_t m = 1; m <= 3; m++) {
-      long s1 = (m == 1) ? 200 : 0, s2 = (m == 2) ? 200 : 0, s3 = (m == 3) ? 200 : 0;
-      rawMoveMixed(s1, s2, s3);   delay(600);
-      rawMoveMixed(-s1, -s2, -s3); delay(600);
+      float s1 = (m == 1) ? 200 : 0, s2 = (m == 2) ? 200 : 0, s3 = (m == 3) ? 200 : 0;
+      queuePush(STEP_RAW, s1, s2, s3, 0.0, -1, false);
+      queuePush(STEP_WAIT, 0, 0, 0, 600.0, -1, false);
+      queuePush(STEP_RAW, -s1, -s2, -s3, 0.0, -1, false);
+      queuePush(STEP_WAIT, 0, 0, 0, 600.0, -1, m == 3);
     }
-    isMoving = false;
-    pendingMotors = 0;
-    Serial.println(F("{\"status\":\"test_done\",\"synced\":false}"));
+    positionSynced = false;
     return;
   }
 

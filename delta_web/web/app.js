@@ -186,7 +186,13 @@ function renderVision() {
   $('hud').hidden = !on;
   $('fps').textContent = (v.fps || 0).toFixed(0); $('devHud').textContent = v.device_label ? `${v.device_label.toUpperCase()} ${v.infer_ms ? v.infer_ms.toFixed(0) + ' ms' : ''}` : '—';
   $('tot').textContent = v.total || 0; $('inf').textContent = (v.dets || []).length; $('stDet').textContent = v.total || 0; $('detN').textContent = (v.dets || []).length;
-  if (v.cfg && !$('demoChk').matches(':focus')) { $('demoChk').checked = !!v.cfg.demo; $('camSel').value = v.cfg.camera; $('camH').value = v.cfg.cam_h; $('confRange').value = v.cfg.conf; $('confV').textContent = (+v.cfg.conf).toFixed(2); }
+  if (v.cfg) {
+    const free = id => document.activeElement !== $(id);                  // поле под курсором не трогаем
+    if (free('demoChk')) $('demoChk').checked = !!v.cfg.demo;
+    if (free('camSel') && String($('camSel').value) !== String(v.cfg.camera)) $('camSel').value = v.cfg.camera;
+    if (free('camH') && String($('camH').value) !== String(v.cfg.cam_h)) $('camH').value = v.cfg.cam_h;
+    if (free('confRange') && +$('confRange').value !== +v.cfg.conf) { $('confRange').value = v.cfg.conf; $('confV').textContent = (+v.cfg.conf).toFixed(2); }
+  }
   // модели и вычислители
   const models = v.models || [];
   if ($('modelChips').children.length !== models.length) $('modelChips').innerHTML = models.map(m => `<button data-model="${m}" aria-pressed="${m === (v.cfg || {}).model}">${m}</button>`).join('');
@@ -429,9 +435,9 @@ document.addEventListener('change', e => {
 });
 $('nav').addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; document.querySelectorAll('#nav button').forEach(x => x.removeAttribute('aria-current')); b.setAttribute('aria-current', 'page'); document.querySelectorAll('.screen').forEach(s => s.classList.toggle('on', s.id === 's-' + b.dataset.s)); });
 document.addEventListener('keydown', e => {
-  if (['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target.tagName)) return;
+  if (e.key === 'Escape') { e.preventDefault(); A.stop(); return; }      // СТОП работает из любого поля
+  if (['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target.tagName) || e.target.isContentEditable) return;
   const m = {'1': 'control', '2': 'cal', '3': 'vision', '4': 'settings', '5': 'log'}[e.key]; if (m) { document.querySelector(`#nav [data-s="${m}"]`).click(); return; }
-  if (e.key === 'Escape') { A.stop(); return; }
   if (!$('s-control').classList.contains('on') || !ST.synced) return;
   const j = {ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1]}[e.key];
   if (j) { e.preventDefault(); jog(...j); } if (e.key === 'PageUp') { e.preventDefault(); jogZ(-1); } if (e.key === 'PageDown') { e.preventDefault(); jogZ(1); }

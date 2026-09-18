@@ -65,11 +65,11 @@ class CamCalibration:
 
     def recompute(self) -> None:
         pts = self.points
+        self.homography = None
         if len(pts) < 2:
             self.matrix = [row[:] for row in IDENTITY]
             self.residual_mm = 0.0
             return
-        self.homography = None
         if len(pts) == 2:
             self.matrix = self._similarity(pts[0], pts[1], self.mirror)
         else:

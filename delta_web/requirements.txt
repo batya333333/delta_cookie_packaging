@@ -6,3 +6,4 @@ opencv-python>=4.11
 pyserial>=3.5
 
 ultralytics>=8.3    # YOLO. Тянет torch (~500 МБ). Без него работает демо-режим зрения.
+lap>=0.5.12         # трекер ultralytics (model.track) — иначе он попытается поставить lap сам при первом кадре
