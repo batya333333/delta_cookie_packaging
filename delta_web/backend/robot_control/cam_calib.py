@@ -9,8 +9,10 @@ cam_calib.py — привязка камеры к роботу.
 по парам «где печенье видит камера» ↔ «где над ним оказался схват».
 
 2 точки — подобие (масштаб, поворот, сдвиг; зеркало — по флагу),
-3 и больше — полное аффинное по МНК (ловит и неравный масштаб по осям,
-и наклон камеры). Хранится в JSON рядом с проектом.
+3 и больше — полное аффинное по МНК (ловит и неравный масштаб по осям),
+5 и больше — проективное (гомография 3×3): камера, глядящая на поле
+наискось, даёт перспективу, которую аффинная модель не ловит. Берётся та
+модель, у которой невязка меньше. Хранится в JSON рядом с проектом.
 """
 
 from __future__ import annotations
@@ -38,14 +40,28 @@ class CamCalibration:
     points: list[CamPoint] = field(default_factory=list)
     mirror: bool = False                       # для 2 точек: камера смотрит «зеркально»
     matrix: list[list[float]] = field(default_factory=lambda: [row[:] for row in IDENTITY])
+    homography: Optional[list[list[float]]] = None   # 3×3, если проективная модель точнее
     residual_mm: float = 0.0                   # средняя невязка по точкам
     pending: Optional[dict] = None             # отмеченное печенье, ждём «схват над ним»
 
     # ------------------------------------------------------------ математика
     def apply(self, vx: float, vy: float) -> tuple[float, float]:
-        m = self.matrix
-        return (m[0][0] * vx + m[0][1] * vy + m[0][2],
-                m[1][0] * vx + m[1][1] * vy + m[1][2])
+        return self._apply_matrix(self.map_matrix(), vx, vy)
+
+    @staticmethod
+    def _apply_matrix(m: list[list[float]], vx: float, vy: float) -> tuple[float, float]:
+        x = m[0][0] * vx + m[0][1] * vy + m[0][2]
+        y = m[1][0] * vx + m[1][1] * vy + m[1][2]
+        if len(m) == 3:                        # проективная: делим на w
+            w = m[2][0] * vx + m[2][1] * vy + m[2][2]
+            if abs(w) < 1e-9:
+                return (x, y)
+            return (x / w, y / w)
+        return (x, y)
+
+    def map_matrix(self) -> list[list[float]]:
+        """Матрица, которой пользуется зрение: 3×3 (проективная) или 2×3 (аффинная)."""
+        return self.homography if self.homography else self.matrix
 
     def recompute(self) -> None:
         pts = self.points
@@ -53,15 +69,54 @@ class CamCalibration:
             self.matrix = [row[:] for row in IDENTITY]
             self.residual_mm = 0.0
             return
+        self.homography = None
         if len(pts) == 2:
             self.matrix = self._similarity(pts[0], pts[1], self.mirror)
         else:
             self.matrix = self._affine_lsq(pts)
+        self.residual_mm = self._residual(self.matrix)
+        if len(pts) >= 5:
+            H = self._homography_lsq(pts)
+            if H is not None:
+                res_h = self._residual(H)
+                if res_h < 0.8 * self.residual_mm:      # берём проективную, только если заметно точнее
+                    self.homography = H
+                    self.residual_mm = res_h
+
+    def _residual(self, m: list[list[float]]) -> float:
         errs = []
-        for p in pts:
-            x, y = self.apply(p.vx, p.vy)
+        for p in self.points:
+            x, y = self._apply_matrix(m, p.vx, p.vy)
             errs.append(math.hypot(x - p.rx, y - p.ry))
-        self.residual_mm = round(sum(errs) / len(errs), 2)
+        return round(sum(errs) / max(len(errs), 1), 2)
+
+    @staticmethod
+    def _homography_lsq(pts: list[CamPoint]) -> Optional[list[list[float]]]:
+        """Гомография камера→робот по МНК (DLT, h33 = 1). None, если система вырождена."""
+        try:
+            import numpy as np
+        except Exception:
+            return None
+        rows, rhs = [], []
+        for p in pts:
+            rows.append([p.vx, p.vy, 1, 0, 0, 0, -p.rx * p.vx, -p.rx * p.vy]); rhs.append(p.rx)
+            rows.append([0, 0, 0, p.vx, p.vy, 1, -p.ry * p.vx, -p.ry * p.vy]); rhs.append(p.ry)
+        A = np.array(rows, float); b = np.array(rhs, float)
+        try:
+            h, *_ = np.linalg.lstsq(A, b, rcond=None)
+        except np.linalg.LinAlgError:
+            return None
+        if not np.all(np.isfinite(h)):
+            return None
+        H = [[float(h[0]), float(h[1]), float(h[2])],
+             [float(h[3]), float(h[4]), float(h[5])],
+             [float(h[6]), float(h[7]), 1.0]]
+        # перспектива не должна менять знак w внутри разумного поля (±300 мм камеры)
+        for vx in (-300, 300):
+            for vy in (-300, 300):
+                if H[2][0] * vx + H[2][1] * vy + 1.0 <= 0.2:
+                    return None
+        return H
 
     @staticmethod
     def _similarity(p1: CamPoint, p2: CamPoint, mirror: bool) -> list[list[float]]:
@@ -119,6 +174,7 @@ class CamCalibration:
             "matrix": [[round(v, 5) for v in row] for row in m],
             "scale_x": round(sx, 3), "scale_y": round(sy, 3), "angle_deg": round(ang, 1),
             "mirrored": det < 0, "residual_mm": self.residual_mm,
+            "projective": self.homography is not None,
             "active": len(self.points) >= 2,
         }
 

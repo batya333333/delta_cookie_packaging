@@ -7,3 +7,5 @@ __pycache__/
 *.pyc
 # обучающие чекпоинты — код грузит best.pt, last.pt нужен только как запасной
 delta_web/backend/computer_vision/models/*/last.pt
+# записи с камеры платформы для обучения (видео + кадры)
+delta_web/dataset/

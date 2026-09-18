@@ -168,3 +168,9 @@ def summary() -> str:
             continue
         parts.append(f"{d.key}={'да' if d.available else 'нет'}")
     return "  ".join(parts)
+
+
+# Один замок на весь инференс torch в процессе: две модели (верхняя камера и камера
+# платформы) из разных потоков на MPS роняют процесс без трассировки.
+import threading as _threading
+INFER_LOCK = _threading.RLock()

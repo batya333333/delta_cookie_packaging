@@ -103,6 +103,7 @@ class VisionFrame:
     timestamp: str = ""
     inference_ms: float = 0.0              # время работы сети на этом кадре
     device_label: str = ""                 # на чём считали
+    raw: Optional[np.ndarray] = None       # кадр камеры без разметки (для внешней обработки)
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -242,7 +243,7 @@ def build_tracker_panel(dets: list[Detection], fh: int) -> np.ndarray:
                 cv2.FONT_HERSHEY_SIMPLEX, 0.52, (0, 220, 255), 1, cv2.LINE_AA)
     cv2.line(canvas, (4, hh), (pw - 4, hh), (45, 70, 110), 1)
     max_vis = max(1, (fh - hh - pad - 20) // ih)
-    visible = dets[:max_vis]
+    visible = sorted(dets, key=lambda d: d.id)[:max_vis]   # по id, чтобы панель не прыгала
     for i, d in enumerate(visible):
         yo = hh + pad + i * ih
         if i % 2 == 0:
@@ -441,8 +442,13 @@ class VisionEngine:
 
     def cam_to_robot(self, x: float, y: float) -> tuple[float, float]:
         m = self.robot_map
-        return (round(m[0][0] * x + m[0][1] * y + m[0][2], 1),
-                round(m[1][0] * x + m[1][1] * y + m[1][2], 1))
+        rx = m[0][0] * x + m[0][1] * y + m[0][2]
+        ry = m[1][0] * x + m[1][1] * y + m[1][2]
+        if len(m) == 3:                                    # проективная привязка (3×3)
+            w = m[2][0] * x + m[2][1] * y + m[2][2]
+            if abs(w) > 1e-9:
+                rx, ry = rx / w, ry / w
+        return (round(rx, 1), round(ry, 1))
 
     def pixel_to_robot_mm(self, cx_px: float, cy_px: float) -> tuple[float, float]:
         """
@@ -507,6 +513,7 @@ class VisionEngine:
         hud.device_text = "DEMO" if self.cfg.demo_mode else _hud_ascii(self.device_label)
         hud.inference_ms = self.inference_ms
 
+        raw = frame.copy()                      # render рисует прямо в кадре
         image = self.render(frame, detections, fps, hud)
         return VisionFrame(
             image=image,
@@ -516,21 +523,41 @@ class VisionEngine:
             timestamp=datetime.now().strftime("%H:%M:%S.%f")[:-3],
             inference_ms=self.inference_ms,
             device_label=hud.device_text,
+            raw=raw,
         )
 
+    TRACK_CONF_FLOOR = 0.15       # трекеру отдаём и слабые боксы, чтобы он не терял id
+    SHOW_HYSTERESIS = 0.7         # уже показанное печенье держим, пока conf ≥ 0.7·порога
+
     def _detect(self, frame) -> list[tuple[int, float, float, float, float, float]]:
+        """
+        Детекция + трекинг. Порог conf из настроек применяется ПОСЛЕ трекера и с
+        гистерезисом: раньше бокс, у которого уверенность колебалась около порога,
+        то пропадал, то появлялся с новым id, и таблица в пульте дёргалась.
+        """
         out = []
-        results = self.model.track(frame, imgsz=self.cfg.imgsz, persist=True,
-                                   conf=self.cfg.conf, verbose=False,
-                                   device=self.torch_device)
+        from .compute_device import INFER_LOCK
+        with INFER_LOCK:
+            results = self.model.track(frame, imgsz=self.cfg.imgsz, persist=True,
+                                       conf=min(self.cfg.conf, self.TRACK_CONF_FLOOR), verbose=False,
+                                       device=self.torch_device)
+        shown = getattr(self, "_shown_ids", set())
+        now_shown = set()
         for r in results:
             if r.boxes is None:
                 continue
             for box in r.boxes:
                 if box.id is None:
                     continue
+                tid = int(box.id[0]); conf = float(box.conf[0])
+                limit = self.cfg.conf * (self.SHOW_HYSTERESIS if tid in shown else 1.0)
+                if conf < limit:
+                    continue
                 x1, y1, x2, y2 = box.xyxy[0].tolist()
-                out.append((int(box.id[0]), x1, y1, x2, y2, float(box.conf[0])))
+                out.append((tid, x1, y1, x2, y2, conf))
+                now_shown.add(tid)
+        self._shown_ids = now_shown
+        out.sort(key=lambda t: t[0])             # стабильный порядок: по id
         return out
 
     def _demo_frame(self):

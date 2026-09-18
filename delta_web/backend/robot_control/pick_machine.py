@@ -40,6 +40,7 @@ class PickConfig:
     drop_z: Optional[float] = None
     use_vacuum: bool = False
     firmware_cycle: bool = True    # True = команда pick, False = шаги из Python
+    align_before_pick: bool = False  # доводка по камере на платформе перед спуском
     cycle_timeout_s: float = 60.0  # страховка: цикл не должен висеть вечно
 
     def validate(self, z_min: float, z_max: float) -> Optional[str]:
@@ -71,11 +72,16 @@ class PickMachine:
     WAIT_LIFT = "wait_lift"
     WAIT_DROP = "wait_drop"
     WAIT_RELEASE = "wait_release"
+    WAIT_APPROACH_ALIGN = "wait_approach_align"   # подлетели, ждём остановки перед доводкой
+    ALIGNING = "aligning"                         # камера платформы двигает робота
 
     def __init__(self, link: DeltaLink, config: Optional[PickConfig] = None):
         self.link = link
         self.cfg = config or PickConfig()
         self.state = self.IDLE
+        # aligner(x, y, done): запускает доводку в фоне и зовёт done((x', y') | None)
+        self.aligner = None
+        self._align_result = None
         self.target: Optional[tuple[float, float]] = None
         self.target_id: Optional[int] = None
         self.cycles_done = 0
@@ -85,13 +91,24 @@ class PickMachine:
     def is_busy(self) -> bool:
         return self.state != self.IDLE
 
-    def start(self, x_mm: float, y_mm: float, cookie_id: Optional[int] = None) -> bool:
+    def start(self, x_mm: float, y_mm: float, cookie_id: Optional[int] = None,
+              skip_align: bool = False) -> bool:
         if self.is_busy():
             return False
         self.target = (x_mm, y_mm)
         self.target_id = cookie_id
         self._last_change = time.time()
 
+        if self.cfg.align_before_pick and self.aligner is not None and not skip_align:
+            # сначала подлёт, потом камера платформы поправит XY, и только тогда цикл
+            self.link.move(x_mm, y_mm, self.cfg.z_approach)
+            self._align_result = None
+            self._go(self.WAIT_APPROACH_ALIGN)
+            return True
+
+        return self._launch_cycle(x_mm, y_mm)
+
+    def _launch_cycle(self, x_mm: float, y_mm: float) -> bool:
         if self.cfg.firmware_cycle:
             self._cmd_id = self.link.pick(
                 x=x_mm, y=y_mm,
@@ -143,13 +160,34 @@ class PickMachine:
                 self._finish()
             return None
 
+        if self.state == self.ALIGNING:
+            if self._align_result is None:
+                return None
+            res = self._align_result
+            self._align_result = None
+            if res is False:                     # печенья не видно — берём как есть
+                msg = "[PICK] Доводка не удалась, захват из расчётной точки"
+            else:
+                self.target = (res[0], res[1])
+                msg = None
+            x, y = self.target
+            if not self._launch_cycle(x, y):
+                self.abort()
+                return "[PICK] Команда цикла не ушла после доводки"
+            return msg
+
         if not self.link.ready.is_set():
             return None
 
         x, y = self.target or (0.0, 0.0)
         cfg = self.cfg
 
-        if self.state == self.WAIT_APPROACH:
+        if self.state == self.WAIT_APPROACH_ALIGN:
+            self._go(self.ALIGNING)
+            def done(result):
+                self._align_result = result if result else False
+            self.aligner(x, y, done)
+        elif self.state == self.WAIT_APPROACH:
             self.link.move(x, y, cfg.z_pick)
             self._go(self.WAIT_LOWER)
         elif self.state == self.WAIT_LOWER:

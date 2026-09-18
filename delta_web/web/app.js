@@ -117,6 +117,11 @@ function renderState() {
   $('gripBtn').textContent = gripClosed ? 'Разжать' : 'Сжать';
   // контроль по энкодерам
   $('verifyChk').checked = !!st.verify_on; $('fixChk').checked = !!st.autofix; $('tolHint').textContent = st.err_limit_pulses;
+  if (!$('guardIn').matches(':focus')) $('guardIn').value = st.guard_deg; if (!$('retractIn').matches(':focus')) $('retractIn').value = st.retract_deg;
+  if (!$('desyncIn').matches(':focus')) $('desyncIn').value = st.desync_pulses; if (!$('bumpIn').matches(':focus')) $('bumpIn').value = st.bump_pin;
+  const fw35 = /^3\.[5-9]|^[4-9]/.test(st.firmware || '');
+  $('guardState').className = 'state ' + (!fw35 ? 'mute' : st.guard_deg > 0 ? 'ok' : 'warn');
+  $('guardState').textContent = !fw35 ? 'нужна прошивка 3.5' : st.guard_deg > 0 ? `сторож ${st.guard_deg}° · упоров ${st.stalls || 0}` + (st.shaft_max_deg ? ` · последний ход ${st.shaft_max_deg}°` : '') : 'сторож выключен';
   $('vT').textContent = conn ? fmtPos(st.x, st.y, st.z) : '—';
   $('adoptBtn').disabled = !(conn && st.synced && st.actual_xyz && !st.moving);
   if (st.actual_xyz && st.synced) {
@@ -163,15 +168,10 @@ function fillWorkspace() {
 function fillPick() {
   if (PICK.z_pick === undefined) return;
   $('zApp').value = PICK.z_approach; $('zPick').value = PICK.z_pick; $('dropX').value = PICK.drop_x; $('dropY').value = PICK.drop_y;
-  $('fwCycleChk').checked = !!PICK.firmware_cycle; $('vacChk').checked = !!PICK.use_vacuum;
+  $('fwCycleChk').checked = !!PICK.firmware_cycle; $('vacChk').checked = !!PICK.use_vacuum; $('alignChk').checked = !!PICK.align_before_pick;
   $('xyLim').value = AUTO.xy_limit; $('minConf').value = AUTO.min_conf;
 }
-function renderPorts() {
-  const sel = $('portSel'); const cur = sel.value;
-  sel.innerHTML = PORTS.length ? PORTS.map(p => `<option value="${esc(p.device)}">${p.board ? '★ ' : ''}${esc(p.device)}${p.system ? ' — системный' : ''}</option>`).join('') : '<option value="">портов нет</option>';
-  const board = PORTS.find(p => p.board); sel.value = cur && PORTS.some(p => p.device === cur) ? cur : board ? board.device : (PORTS[0] || {}).device || '';
-  $('portsList').innerHTML = PORTS.length ? PORTS.map(p => `<div class="${p.system ? 'sys' : ''}"><span>${p.board ? '★ ' : ''}${esc(p.device)}</span><small>${p.board ? 'плата · ' : ''}${esc(p.system ? 'системный, не плата' : p.desc)}</small></div>`).join('') : '<div class="sys"><span>портов нет</span><small>нужен pyserial и плата в USB</small></div>';
-}
+
 function renderCycle() { [...$('cycle').children].forEach((c, i) => c.className = i < cycleStep ? 'done' : i === cycleStep ? 'now' : ''); }
 
 /* ───────── отрисовка: зрение ───────── */
@@ -195,17 +195,95 @@ function renderVision() {
   if ($('devChips').children.length !== devs.length) $('devChips').innerHTML = devs.map(d => `<button data-dev="${d.key}" ${d.available ? '' : 'disabled'} title="${esc(d.note)}">${esc(d.label)}</button>`).join('');
   [...$('devChips').children].forEach(b => b.setAttribute('aria-pressed', b.dataset.dev === (v.device_key || (v.cfg || {}).device)));
   // детекции
-  const rows = v.dets || [];
-  $('detRows').innerHTML = rows.length ? rows.map(r => `<tr class="${r.ok ? '' : 'out'}" title="${esc(r.why || 'авто-режим возьмёт')}"><td>${r.id}${r.why ? `<br><small>${esc(r.why)}</small>` : ''}</td><td>${(+r.x).toFixed(0)}</td><td>${(+r.y).toFixed(0)}</td><td>${(+r.speed).toFixed(0)}</td><td>${(+r.conf).toFixed(2)}</td><td class="act"><button class="btn ghost sm" data-act="detMove(${r.id})">ехать</button> <button class="btn ghost sm" data-act="detPick(${r.id})">захватить</button> <button class="btn ghost sm" data-act="camMark(${r.id})" title="запомнить, где камера видит это печенье, для привязки">точка</button></td></tr>`).join('') : `<tr><td colspan="6" class="hint">${on ? 'в кадре пусто' : 'зрение выключено'}</td></tr>`;
+  const rows = (v.dets || []).slice().sort((a, b) => a.id - b.id);
+  renderDetTable(rows, on);
   $('dets').innerHTML = rows.map(r => `<circle cx="${r.x}" cy="${-r.y}" r="12" fill="var(--ok)" opacity="${r.ok ? .75 : .3}"/>`).join('');
   // привязка камеры к роботу
+  const tp = v.top || {};
+  $('topInfo').textContent = tp.on ? `${tp.state === 'parallax' ? 'замер параллакса' : 'наведение'} · ${tp.note || ''}` : (tp.v_px_per_mm ? `параллакс ${tp.v_px_per_mm[0]} / ${tp.v_px_per_mm[1]} px/мм · пол z≈${tp.z_floor ?? '—'}` : 'параллакс не замерен: наведение без поправки на высоту');
   const c = v.cal || {};
   $('ccState').className = 'state ' + (c.active ? 'ok' : c.n ? 'warn' : 'mute');
   $('ccState').textContent = c.active ? `${c.n} точки · невязка ${c.residual_mm} мм` : c.n ? '1 точка — нужна ещё' : 'нет';
   $('ccHere').disabled = !(c.pending && ST.synced && !ST.moving);
   $('ccHere').textContent = c.pending ? `схват над ID ${c.pending.det_id}` : 'схват над ним';
   if (!$('ccMirror').matches(':focus')) $('ccMirror').checked = !!c.mirror;
+  renderHand(v.hand || {});
   $('ccInfo').textContent = c.active ? `масштаб ${c.scale_x} / ${c.scale_y} · поворот ${c.angle_deg}°${c.mirrored ? ' · зеркально' : ''}` : (c.pending ? `отмечено ID ${c.pending.det_id}: камера (${(+c.pending.vx).toFixed(0)}, ${(+c.pending.vy).toFixed(0)}) — подведи схват и нажми` : '');
+}
+
+/* ───────── таблица печений: строки живут по id ─────────
+   Перерисовка целиком на каждом кадре заставляла таблицу дёргаться: трекер
+   отдаёт печенья в своём порядке, теряет и находит их заново. Здесь строка
+   создаётся один раз, обновляются только изменившиеся ячейки, порядок — по
+   id, а пропавшее печенье гаснет и удаляется лишь через DET_KEEP_MS. */
+const DET_KEEP_MS = 1500;
+const detSeen = new Map();                       // id → когда видели в последний раз
+const setText = (el, v) => { const t = el.firstChild; if (t && t.nodeType === 3 && !t.nextSibling) { if (t.data !== v) t.data = v; } else if (el.textContent !== v) el.textContent = v; };
+function renderDetTable(rows, on) {
+  const tb = $('detRows'); const now = Date.now();
+  const byId = new Map(rows.map(r => [String(r.id), r]));
+  rows.forEach(r => detSeen.set(String(r.id), now));
+  for (const [id, t] of detSeen) if (!byId.has(id) && now - t > DET_KEEP_MS) {
+    detSeen.delete(id); const tr = tb.querySelector(`tr[data-id="${id}"]`); if (tr) tr.remove();
+  }
+  let ph = tb.querySelector('tr.ph');
+  if (!detSeen.size) {
+    if (!ph) { tb.innerHTML = '<tr class="ph"><td colspan="6" class="hint"></td></tr>'; ph = tb.firstElementChild; }
+    setText(ph.firstElementChild, on ? 'в кадре пусто' : 'зрение выключено'); return;
+  }
+  if (ph) ph.remove();
+  let prev = null;
+  [...detSeen.keys()].sort((a, b) => a - b).forEach(id => {
+    let tr = tb.querySelector(`tr[data-id="${id}"]`);
+    if (!tr) {
+      tr = document.createElement('tr'); tr.dataset.id = id;
+      tr.innerHTML = `<td><span class="did">${id}</span><small class="dwhy"></small></td><td class="dx"></td><td class="dy"></td><td class="dv"></td><td class="dc"></td><td class="act"><button class="btn ghost sm" data-act="detMove(${id})">ехать</button> <button class="btn ghost sm" data-act="detPick(${id})">захватить</button> <button class="btn ghost sm" data-act="camMark(${id})" title="запомнить, где камера видит это печенье, для привязки">точка</button> <button class="btn ghost sm" data-act="topAlign(${id})" title="навести платформу над печеньем замкнутым контуром по верхней камере (по жёлтой метке)">навести</button></td>`;
+    }
+    const want = prev ? prev.nextElementSibling : tb.firstElementChild;
+    if (tr !== want) tb.insertBefore(tr, want);
+    const r = byId.get(id);
+    if (r) {
+      setText(tr.querySelector('.dx'), (+r.x).toFixed(0)); setText(tr.querySelector('.dy'), (+r.y).toFixed(0));
+      setText(tr.querySelector('.dv'), (+r.speed).toFixed(0)); setText(tr.querySelector('.dc'), (+r.conf).toFixed(2));
+      setText(tr.querySelector('.dwhy'), r.why || '');
+      const cls = r.ok ? '' : 'out'; if (tr.className !== cls) tr.className = cls;
+      const title = r.why || 'авто-режим возьмёт'; if (tr.title !== title) tr.title = title;
+    } else {
+      setText(tr.querySelector('.dwhy'), 'потеряно из кадра');
+      if (tr.className !== 'gone') { tr.className = 'gone'; tr.title = 'печенье пропало из кадра — строка исчезнет через секунду'; }
+    }
+    prev = tr;
+  });
+}
+
+/* ───────── камера на платформе ───────── */
+let hdTimer = null;
+function renderHand(h) {
+  const on = !!h.on, busy = h.busy;
+  $('hdBtn').textContent = on ? '■ Выключить' : '▶ Включить';
+  $('hdCalBtn').disabled = !on || !!busy || !ST.synced; $('hdAlignBtn').disabled = !on || !!busy || !ST.synced || !(h.cal && h.cal.ok);
+  $('hdCalBtn').textContent = busy === 'cal' ? '… калибрую' : 'калибровать'; $('hdAlignBtn').textContent = busy === 'align' ? '… довожу' : 'довести';
+  const st = $('hdState'); st.className = 'state ' + (!on ? 'mute' : h.error ? 'crit' : busy ? 'acc' : (h.cal && h.cal.ok) ? 'ok' : 'warn');
+  st.textContent = !on ? 'выкл' : h.error ? 'ошибка' : busy === 'cal' ? 'калибровка' : busy === 'align' ? 'доводка' : (h.cal && h.cal.ok) ? `откалибрована · ${h.cal.px_per_mm} px/мм · z ${h.cal.z_cal}` : 'без калибровки';
+  if (!$('hdCam').matches(':focus') && h.camera != null) $('hdCam').value = h.camera;
+  const img = $('hdImg');
+  if (on && !hdTimer) { img.hidden = false; img.src = '/hand_video?' + Date.now(); hdTimer = true; }
+  if (!on && hdTimer) { hdTimer = null; img.hidden = true; img.src = ''; }
+  const det = h.detector || {};
+  if (!$('hdDet').matches(':focus') && det.mode) $('hdDet').value = det.mode;
+  const models = det.models || [];
+  if ($('hdModel').options.length !== models.length) $('hdModel').innerHTML = models.map(m => `<option value="${m}">${m}</option>`).join('');
+  if (!$('hdModel').matches(':focus') && det.model) $('hdModel').value = det.model;
+  if (!$('hdConf').matches(':focus') && det.conf != null) $('hdConf').value = det.conf;
+  $('hdDetInfo').textContent = det.error ? 'ошибка модели: ' + det.error : det.mode === 'color' ? 'печенье ищется по цвету' : `модель ${det.model || '—'} на ${det.device || '—'}`;
+  const au = h.auto || {};
+  if (!$('hdAutoChk').matches(':focus')) $('hdAutoChk').checked = !!au.on;
+  $('hdAutoChk').disabled = !on || !(h.cal && h.cal.ok);
+  if (!$('hdAction').matches(':focus') && au.action) $('hdAction').value = au.action;
+  const stName = {off: '', search: 'ищу печенье', align: 'довожу', centered: 'в центре', down: 'внизу'}[au.state] || au.state || '';
+  $('hdAutoInfo').textContent = au.on ? `${stName}${au.note ? ' · ' + au.note : ''}` : '';
+  const l = h.last;
+  $('hdInfo').textContent = !on ? (h.error ? 'ошибка: ' + h.error : 'камера выключена') : !l ? 'нет кадра' : !l.found ? 'печенье в кадре не найдено' : (l.dx_mm != null ? `печенье смещено на ${l.dx_mm > 0 ? '+' : ''}${l.dx_mm} / ${l.dy_mm > 0 ? '+' : ''}${l.dy_mm} мм` : `печенье найдено в (${l.cx}, ${l.cy}) px — нужна калибровка`) + (l.cut ? ' · обрезано краем кадра' : '') + (l.det ? ` · ${l.det === 'yolo' ? 'YOLO ' + (l.conf || '') : 'цвет'}` : '');
 }
 
 /* ───────── отрисовка: калибровка и драйверы ───────── */
@@ -291,6 +369,14 @@ const A = {
   async listCameras() { const r = await api('cameras'); const list = (r.cameras || []).map(c => `${c.index}: ${c.name}`).join(' · '); toast(list ? 'Камеры: ' + list : (r.note || 'камер не найдено'), list ? 'ok' : 'warn'); },
   async detMove(id) { await api('det_move', {id}); },
   async camMark(id) { await api('cam_cal_mark', {id}); },
+  async topAlign(id) { await api('top_align', {id}); toast(`Навожу платформу над ID ${id} по верхней камере`, ''); },
+  async topParallax() { await api('top_parallax', {dz: 40, z_floor: $('zPick').value}); toast('Замер параллакса: подъём на 40 мм и обратно', ''); },
+  async handToggle() { const h = (VIS.hand || {}); if (h.on) await api('hand_stop', {}); else await api('hand_start', {camera: $('hdCam').value}); },
+  async handCalibrate() { await api('hand_calibrate', {}); toast('Калибровка камеры платформы: робот сдвинется на ±шаг по X и Y', ''); },
+  async handAlign() { await api('hand_align', {}); },
+  async handAuto(on) { try { await api('hand_auto', {on, action: $('hdAction').value}); } catch (e) { toast(e.message, 'crit'); $('hdAutoChk').checked = false; } },
+  handDetector: debounce(async () => { try { await api('hand_detector', {mode: $('hdDet').value, model: $('hdModel').value, conf: $('hdConf').value}); } catch (e) { toast(e.message, 'crit'); } }, 300),
+  handParams: debounce(async () => { try { await api('hand_params', {step_mm: $('hdStep').value, tol_mm: $('hdTol').value}); } catch (e) { toast(e.message, 'crit'); } }, 500),
   async camHere() { await api('cam_cal_here'); },
   async camReset() { await api('cam_cal_reset'); },
   async detPick(id) { await api('det_pick', {id}); },
@@ -303,6 +389,8 @@ const A = {
   async wsReset() { await api('limits_reset'); toast('Заводские значения, память платы стёрта', 'warn'); },
   async gearApply() { await api('gear', {value: $('gearIn').value, save: true}); toast('Редуктор записан · нужен SetPos', 'ok'); },
   async currentApply() { await api('current', {ma: $('ma').value, hold: $('hold').value, save: true}); },
+  async guardApply() { await api('guard', {guard: $('guardIn').value, retract: $('retractIn').value, desync: $('desyncIn').value, bump: $('bumpIn').value, save: true}); toast(`Сторож: порог ${$('guardIn').value}°, отвод ${$('retractIn').value}°, рассинхрон ${$('desyncIn').value} имп · сохранено`, 'ok'); },
+  async speedPreset(feed, ramp) { $('feedIn').value = feed; $('rampIn').value = ramp; await A.speedApply(); },
   async speedApply() { await api('speed', {feed: $('feedIn').value, value: $('speedIn').value, ramp: $('rampIn').value, save: true}); toast(`Скорость ${$('feedIn').value} мм/с, разгон ${$('rampIn').value} мс, потолок ${$('speedIn').value} об/мин · сохранено`, 'ok'); },
   async tolApply() { await api('set_verify', {on: $('verifyChk').checked, err_limit: $('tolRange').value}); toast('Допуск применён', 'ok'); },
   async saveCfg() { await api('save'); toast('Параметры сохранены в память платы', 'ok'); },
@@ -314,7 +402,7 @@ const A = {
   renderLog, calPreview: debounce(async () => { if (!(CAL.top && CAL.bottom) || !$('dist').value) return; try { CAL = await api('cal_compute', {distance: $('dist').value, z_bottom_abs: $('zabs').value}); renderCal(); } catch (e) { $('calOut').textContent = '⚠ ' + e.message; } }, 400),
   wsPreview, tolInput,
   confInput: debounce(() => { $('confV').textContent = (+$('confRange').value).toFixed(2); api('vision_conf', {conf: $('confRange').value, cam_h: $('camH').value}).catch(() => {}); }, 300),
-  pickParams: debounce(async () => { try { const r = await api('pick_params', {z_approach: $('zApp').value, z_pick: $('zPick').value, drop_x: $('dropX').value, drop_y: $('dropY').value, xy_limit: $('xyLim').value, min_conf: $('minConf').value, use_vacuum: $('vacChk').checked, firmware_cycle: $('fwCycleChk').checked}); PICK = r.pick; AUTO = r.auto; $('pickHint').className = 'hint'; $('pickHint').textContent = 'Параметры применены. Z захвата больше Z подлёта (меньше Z = выше).'; renderState(); } catch (e) { $('pickHint').className = 'hint crit'; $('pickHint').textContent = e.message; } }, 500),
+  pickParams: debounce(async () => { try { const r = await api('pick_params', {z_approach: $('zApp').value, z_pick: $('zPick').value, drop_x: $('dropX').value, drop_y: $('dropY').value, xy_limit: $('xyLim').value, min_conf: $('minConf').value, use_vacuum: $('vacChk').checked, firmware_cycle: $('fwCycleChk').checked, align_before_pick: $('alignChk').checked}); PICK = r.pick; AUTO = r.auto; $('pickHint').className = 'hint'; $('pickHint').textContent = 'Параметры применены. Z захвата больше Z подлёта (меньше Z = выше).'; renderState(); } catch (e) { $('pickHint').className = 'hint crit'; $('pickHint').textContent = e.message; } }, 500),
 };
 function wsPreview() { const x = +$('wx').value || 350, y = +$('wy').value || 350; $('miniBox').setAttribute('x', -x); $('miniBox').setAttribute('y', -y); $('miniBox').setAttribute('width', 2 * x); $('miniBox').setAttribute('height', 2 * y); $('miniT').textContent = `±${x}/${y} · Z ${$('wzmin').value}…${$('wzmax').value}`; }
 function tolInput(el) { $('tolV').textContent = el.value; $('tolD').textContent = (el.value / (ST.steps_per_deg || 8.8888)).toFixed(2); }
@@ -333,7 +421,10 @@ document.addEventListener('change', e => {
   if (e.target === $('verifyChk')) api('set_verify', {on: e.target.checked}).catch(() => {});
   if (e.target === $('fixChk')) api('set_verify', {autofix: e.target.checked}).then(() => toast(e.target.checked ? 'Авто-подгон включён: промах после движения докручивается, поза при отпущенных моторах принимается сама' : 'Авто-подгон выключен — только предупреждения', e.target.checked ? 'ok' : 'warn')).catch(() => {});
   if (e.target === $('followChk')) { followBase = e.target.checked ? [1, 2, 3].map(i => +$('e' + i).textContent || 0) : null; api('cal_follow', {on: e.target.checked}).catch(() => {}); if (!e.target.checked) ['d1', 'd2', 'd3'].forEach(i => $(i).textContent = ''); }
-  if (e.target === $('fwCycleChk') || e.target === $('vacChk')) A.pickParams();
+  if (e.target === $('fwCycleChk') || e.target === $('vacChk') || e.target === $('alignChk')) A.pickParams();
+  if (e.target === $('hdAutoChk')) A.handAuto(e.target.checked);
+  if (e.target === $('hdDet') || e.target === $('hdModel')) A.handDetector();
+  if (e.target === $('hdAction') && $('hdAutoChk').checked) A.handAuto(true);
   if (e.target === $('ccMirror')) api('cam_cal_mirror', {on: e.target.checked}).catch(() => {});
 });
 $('nav').addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; document.querySelectorAll('#nav button').forEach(x => x.removeAttribute('aria-current')); b.setAttribute('aria-current', 'page'); document.querySelectorAll('.screen').forEach(s => s.classList.toggle('on', s.id === 's-' + b.dataset.s)); });

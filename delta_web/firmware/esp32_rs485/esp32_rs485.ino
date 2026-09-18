@@ -63,7 +63,7 @@
 #include <math.h>
 #include <string.h>
 
-#define FW_VERSION "3.4-esp32"
+#define FW_VERSION "3.5-esp32"
 
 // =======================================================
 // ПИНЫ ESP32 И ШИНА RS485
@@ -84,12 +84,13 @@ const int GRIP_LEDC_FREQ = 50;      // 50 Гц = период 20 мс
 const int GRIP_LEDC_BITS = 16;
 
 // =======================================================
-// ГЕОМЕТРИЯ DELTA, мм  (не менять — проверено на железе)
+// ГЕОМЕТРИЯ DELTA, мм; должна совпадать с delta_kinematics.py.
+// Плечо и тяга: замеры владельца между центрами шарниров, 2026-09-17.
 // =======================================================
 const float BASE_RADIUS     = 68.4;
 const float EFFECTOR_RADIUS = 28.8;
-const float UPPER_ARM       = 355.0;
-const float LOWER_ARM       = 710.0;
+const float UPPER_ARM       = 300.0;
+const float LOWER_ARM       = 510.0;
 const float MOTOR_ANGLES[3] = {-90.0, 30.0, 150.0};
 
 // MStep 16 → 3200 импульсов на оборот ВАЛА МОТОРА (подтверждено энкодером:
@@ -221,6 +222,45 @@ uint16_t driverCurrentMa = 0;
 uint8_t  driverHoldLevel = 0;
 int8_t   driverMode = -1;
 uint8_t  driverAck = 0;      // биты: какие драйверы подтвердили последнюю настройку
+
+/*
+ * ЗАЩИТА ОТ УПОРА (3.5).
+ * Во время движения плата по кругу спрашивает у драйверов ошибку слежения вала
+ * (0x39: разница между тем, где вал должен быть, и где он есть; 51200 ед. = 360°).
+ * Пока платформа едет свободно, ошибка — доли градуса. Упёрлась в пол/предмет —
+ * мотор отстаёт, ошибка растёт за десятки миллисекунд. Два опроса подряд выше
+ * порога → аварийный стоп всем трём, снятие защиты драйверов, отвод плеч ВВЕРХ
+ * на retractDeg малой скоростью, синхронизация сброшена (нужен setpos).
+ * То же — если после остановки промах по энкодеру больше порога (медленный упор).
+ * В покое: сдвиг валов больше desyncPulses при «синхронизировано» (рукой,
+ * перезагрузка драйверов — их счётчики становятся нулём) → синхронизация сброшена.
+ * Концевик-бампер: вход bumpPin (−1 = нет); замыкание во время движения = упор.
+ */
+const uint32_t GUARD_PERIOD_MS = 30;         // опрос 0x39 по кругу; 0xF1 — каждый 4-й слот
+const uint8_t  GUARD_F1_EVERY = 4;
+uint8_t  guardSlot = 0;
+long     restEnc[3] = {0, 0, 0};              // энкодеры в покое после последнего хода/setpos — база для desync
+bool     restEncValid = false;
+uint8_t  bumpCount = 0;                       // антидребезг бампера: подряд активных чтений
+int8_t   moveDirSign[3] = {0, 0, 0};          // знак хода каждого мотора в текущем движении (кадр драйвера)
+const uint16_t RETRACT_RPM = 3;
+const uint16_t RETRACT_RAMP_MS = 300;
+bool     guardEnabled = true;                // NVS "guard" > 0
+float    guardShaftDeg = 6.0;                // порог ошибки вала, ° (NVS "guard")
+uint8_t  guardNeed = 2;                      // опросов подряд с превышением
+float    retractDeg = 3.0;                   // отвод плеч вверх после упора, ° плеча (NVS "retract")
+float    desyncPulses = 20.0;                // сдвиг в покое, импульсов (≈0.8° плеча) (NVS "desync")
+int8_t   bumpPin = -1;                       // GPIO концевика (NVS "bump"), −1 = нет
+bool     bumpActiveLow = true;               // замкнут на землю = сработал
+long     drvShaftErr[4] = {0, 0, 0, 0};      // 0x39, ед. 360/51200 °
+long     drvEncCarry[4] = {0, 0, 0, 0};      // 0x30 обороты
+uint16_t drvEncRaw[4] = {0, 0, 0, 0};        // 0x30 положение в обороте 0…16383
+uint8_t  guardHits[4] = {0, 0, 0, 0};
+uint8_t  guardIndex = 0;
+float    shaftMaxDeg = 0.0;                  // максимум ошибки вала за движение (телеметрия в done)
+bool     stallActive = false;                // идёт отвод после упора
+uint32_t stallRetractUntilMs = 0;
+uint32_t stallCount = 0;
 
 // Настройки MKS SERVO57D
 uint16_t currentMaxSpeedRpm = 600;   // потолок по валу; до 3000 в режиме SR_vFOC
@@ -374,6 +414,9 @@ bool startFixPass();
 void markEncEmitted();
 void queueClear();
 void hardStop();
+void triggerStall(uint8_t addr, float errDeg, const char* why);
+void guardCheck(uint8_t addr);
+void serviceStall();
 void setGripper(int angle);
 void setVacuum(bool on);
 void emitError(const char* code, int16_t id);
@@ -403,6 +446,11 @@ void loadConfig() {
     MOTOR_DIR_SIGN[2] = (int8_t)prefs.getChar("d3", MOTOR_DIR_DEFAULT[2]);
     driverCurrentMa = prefs.getUShort("ma", 0);
     driverHoldLevel = prefs.getUChar("hold", 0);
+    guardShaftDeg = prefs.getFloat("guard", 6.0);
+    guardEnabled  = guardShaftDeg > 0.0;
+    retractDeg    = prefs.getFloat("retract", 3.0);
+    desyncPulses  = prefs.getFloat("desync", 20.0);
+    bumpPin       = (int8_t)prefs.getChar("bump", -1);
     configFromNvs = true;
   }
   prefs.end();
@@ -427,6 +475,10 @@ void saveConfig() {
   prefs.putChar("d3", MOTOR_DIR_SIGN[2]);
   prefs.putUShort("ma", driverCurrentMa);
   prefs.putUChar("hold", driverHoldLevel);
+  prefs.putFloat("guard", guardEnabled ? guardShaftDeg : 0.0);
+  prefs.putFloat("retract", retractDeg);
+  prefs.putFloat("desync", desyncPulses);
+  prefs.putChar("bump", bumpPin);
   prefs.end();
   configFromNvs = true;
 }
@@ -499,6 +551,7 @@ void setup() {
   esp_task_wdt_add(NULL);
 
   RS485.begin(RS485_BAUD, SERIAL_8N1, RS485_RX_PIN, RS485_TX_PIN);
+  if (bumpPin >= 0) pinMode(bumpPin, INPUT_PULLUP);
   RS485.setPins(RS485_RX_PIN, RS485_TX_PIN, -1, RS485_RTS_PIN);
   RS485.setMode(UART_MODE_RS485_HALF_DUPLEX);
 
@@ -547,6 +600,7 @@ void loop() {
   esp_task_wdt_reset(); // цикл жив
   pollRs485();          // ответы драйверов = подтверждение движения
   serviceMotion();      // завершение движения по ответу или по таймауту
+  serviceStall();       // отвод после упора, затем отчёт
   serviceSettle();      // ждём, пока энкодеры замрут, потом подгон / done
   serviceQueue();       // следующий шаг очереди
   serviceEncPoll();     // в покое — энкодеры живьём
@@ -696,6 +750,7 @@ void handleDriverFrame(uint8_t addr, uint8_t cmd, const uint8_t* data, uint8_t d
         Serial.print(status);
         Serial.println(status == 3 ? F(",\"msg\":\"end limit stopped\"}")
                                    : F(",\"msg\":\"run fail\"}"));
+        if (guardEnabled) triggerStall(addr, 0.0, status == 3 ? "driver_limit" : "driver_fail");
       }
       break;
     }
@@ -712,6 +767,7 @@ void handleDriverFrame(uint8_t addr, uint8_t cmd, const uint8_t* data, uint8_t d
         Serial.print(F("{\"error\":\"DRIVER_FAULT\",\"motor\":"));
         Serial.print(addr);
         Serial.println(F(",\"code\":0,\"msg\":\"status query fail\"}"));
+        if (guardEnabled) triggerStall(addr, 0.0, "driver_fail");
       }
       break;
     case 0x83: case 0x9B: case 0x82:
@@ -721,6 +777,9 @@ void handleDriverFrame(uint8_t addr, uint8_t cmd, const uint8_t* data, uint8_t d
     case 0x3A: drvEnable[addr]  = data[0]; drvSeen[addr] |= 4; break;
     case 0x33: drvPulses[addr]  = (long)readSigned(data, 4); drvSeen[addr] |= 8; break;
     case 0x31: drvEncoder[addr] = readSigned(data, 6); drvSeen[addr] |= 16; break;
+    case 0x39: drvShaftErr[addr] = (long)readSigned(data, 4); drvSeen[addr] |= 32; guardCheck(addr); break;
+    case 0x30: drvEncCarry[addr] = (long)readSigned(data, 4);
+               drvEncRaw[addr] = ((uint16_t)data[4] << 8) | data[5]; drvSeen[addr] |= 64; break;
     default: break;   // 0x92, 0xF7, 0xF3, 0x3D — статусы, нам достаточно факта ответа
   }
 }
@@ -747,7 +806,7 @@ void pollRs485() {
 // Ждём конкретный ответ (для диагностики). Блокирует не дольше timeoutMs.
 bool waitDriverReply(uint8_t addr, uint8_t cmd, uint32_t timeoutMs) {
   uint8_t mask = (cmd == 0xF1) ? 1 : (cmd == 0x3E) ? 2 : (cmd == 0x3A) ? 4 :
-                 (cmd == 0x33) ? 8 : (cmd == 0x31) ? 16 : 0;
+                 (cmd == 0x33) ? 8 : (cmd == 0x31) ? 16 : (cmd == 0x39) ? 32 : (cmd == 0x30) ? 64 : 0;
   drvSeen[addr] &= ~mask;
   sendMksSimple(addr, cmd);
   uint32_t t0 = millis();
@@ -827,7 +886,12 @@ void printDriverDiag() {
     bool s3 = waitDriverReply(addr, 0x3A, 40);
     bool s4 = waitDriverReply(addr, 0x33, 40);
     bool s5 = waitDriverReply(addr, 0x31, 40);
+    bool s6 = waitDriverReply(addr, 0x39, 40);
+    bool s7 = waitDriverReply(addr, 0x30, 40);
     Serial.print(F("{\"drv\":")); Serial.print(addr);
+    Serial.print(F(",\"shaft_err_deg\":")); if (s6) Serial.print(drvShaftErr[addr] * 360.0 / 51200.0, 3); else Serial.print(F("null"));
+    Serial.print(F(",\"enc_raw\":")); if (s7) Serial.print(drvEncRaw[addr]); else Serial.print(F("null"));
+    Serial.print(F(",\"enc_turns\":")); if (s7) Serial.print(drvEncCarry[addr]); else Serial.print(F("null"));
     Serial.print(F(",\"alive\":")); Serial.print((s1 || s2 || s3 || s4 || s5) ? F("true") : F("false"));
     Serial.print(F(",\"motion\":")); Serial.print(s1 ? drvStatus[addr] : -1);
     Serial.print(F(",\"protect\":")); Serial.print(s2 ? drvProtect[addr] : -1);
@@ -845,6 +909,8 @@ void printDriverDiag() {
 // =======================================================
 void finishMotion() {
   if (verifyAfterMove && lastEncValid) warnPositionError();
+  if (lastEncValid) { for (int i = 0; i < 3; i++) restEnc[i] = lastEnc[i]; restEncValid = true; }
+  else restEncValid = false;
   markEncEmitted();
   if (activeLast) emitDone(activeId);
   else            emitStep(activeId);
@@ -876,6 +942,7 @@ bool startFixPass() {
   fixing = true;
   pendingMotors = mask;
   moveStartMs = millis();
+  for (int gi = 0; gi < 4; gi++) guardHits[gi] = 0;
   moveDeadlineMs = moveStartMs + FIX_DEADLINE_MS;
   nextPollMs = moveStartMs + POLL_START_MS;
   lastFbSource = "driver";
@@ -901,6 +968,24 @@ void serviceEncPoll() {
   if ((int32_t)(now - encPollNextMs) < 0) return;
   encPollNextMs = now + ENC_POLL_MS;
   if (!readEncoders()) { encPollNextMs = now + ENC_POLL_BACKOFF_MS; return; }
+  if (positionSynced && motorsHeld && !stallActive && restEncValid) {
+    // сдвиг относительно положения покоя после последнего хода (не относительно цели:
+    // остаточный промах после done — не рассинхрон)
+    float worst = 0.0; uint8_t m = 0;
+    for (int i = 0; i < 3; i++) {
+      float d = fabs((float)(lastEnc[i] - restEnc[i])) / ENC_TICKS_PER_PULSE;
+      if (d > worst) { worst = d; m = i + 1; }
+    }
+    if (worst > desyncPulses) {
+      positionSynced = false;
+      queueClear();
+      Serial.print(F("{\"event\":\"desync\",\"motor\":")); Serial.print(m);
+      Serial.print(F(",\"err_pulses\":")); Serial.print(worst, 1);
+      Serial.print(F(",\"msg\":\"валы сдвинулись в покое (рукой или перезагрузка драйверов) — нужен setpos\""));
+      printEncFields();
+      Serial.println(F("}"));
+    }
+  }
   bool changed = !encEmittedValid;
   for (int i = 0; i < 3 && !changed; i++)
     if (labs(lastEnc[i] - encEmitted[i]) > ENC_EMIT_TICKS) changed = true;
@@ -941,6 +1026,16 @@ void serviceSettle() {
 
   settling = false;
   lastSettleMs = now - settleStartMs;
+  if (guardEnabled && lastEncValid) {
+    // промах по энкодеру больше порога сторожа = упёрлись медленно; подгонять нельзя — отвод
+    float limitPulses = guardShaftDeg * MOTOR_STEPS_PER_DEG;
+    for (int i = 0; i < 3; i++) {
+      if (fabs(lastErrPulses[i]) > limitPulses) {
+        triggerStall(i + 1, fabs(lastErrPulses[i]) / MOTOR_STEPS_PER_DEG, "settle");
+        return;
+      }
+    }
+  }
   if (autoFix && lastEncValid && fixPass < FIX_MAX_PASSES && startFixPass()) return;
   finishMotion();
 }
@@ -953,15 +1048,30 @@ void serviceMotion() {
   // Опрос состояния моторов по кругу: незапрошенные ответы «доехал» от трёх
   // драйверов приходят одновременно и сталкиваются на шине, а опрос идёт
   // по одному и всегда доходит.
-  if (pendingMotors && now - moveStartMs > POLL_START_MS && (int32_t)(now - nextPollMs) >= 0) {
-    for (uint8_t k = 0; k < 3; k++) {
-      pollIndex = (pollIndex + 1) % 3;
-      if (pendingMotors & (1 << pollIndex)) {
-        sendMksSimple(pollIndex + 1, 0xF1);
-        break;
+  if (now - moveStartMs > POLL_START_MS && (int32_t)(now - nextPollMs) >= 0) {
+    guardSlot = (guardSlot + 1) % GUARD_F1_EVERY;
+    bool doF1 = !guardEnabled || guardSlot == 0;
+    if (doF1 && pendingMotors) {
+      for (uint8_t k = 0; k < 3; k++) {
+        pollIndex = (pollIndex + 1) % 3;
+        if (pendingMotors & (1 << pollIndex)) {
+          sendMksSimple(pollIndex + 1, 0xF1);
+          break;
+        }
       }
+    } else if (guardEnabled) {
+      // сторож упора: ошибка слежения вала у следующего мотора (каждый мотор раз в 90 мс)
+      guardIndex = (guardIndex + 1) % 3;
+      sendMksSimple(guardIndex + 1, 0x39);
     }
-    nextPollMs = now + POLL_PERIOD_MS;
+    nextPollMs = now + (guardEnabled ? GUARD_PERIOD_MS : POLL_PERIOD_MS);
+  }
+  if (bumpPin >= 0) {
+    if (digitalRead(bumpPin) == (bumpActiveLow ? LOW : HIGH)) {
+      if (++bumpCount >= 3) { bumpCount = 0; triggerStall(0, 0.0, "bump"); return; }   // 3 чтения подряд ≈ 3 цикла loop
+    } else {
+      bumpCount = 0;
+    }
   }
 
   bool finished = false;
@@ -1020,7 +1130,9 @@ void emitDone(int16_t id) {
     Serial.print(F(",\"settle_ms\":")); Serial.print(lastSettleMs);
   }
   if (fixPass) { Serial.print(F(",\"fix\":")); Serial.print(fixPass); }
+  if (guardEnabled) { Serial.print(F(",\"shaft_max_deg\":")); Serial.print(shaftMaxDeg, 2); }
   Serial.println(F("}"));
+  shaftMaxDeg = 0.0;
 }
 
 void emitStep(int16_t id) {
@@ -1071,6 +1183,11 @@ void printInfo() {
   Serial.print(F(",\"drvmode\":")); Serial.print(driverMode);
   Serial.print(F(",\"verify\":")); Serial.print(verifyAfterMove ? F("true") : F("false"));
   Serial.print(F(",\"errlimit\":")); Serial.print(posErrWarnPulses, 1);
+  Serial.print(F(",\"guard\":")); Serial.print(guardEnabled ? guardShaftDeg : 0.0, 1);
+  Serial.print(F(",\"retract\":")); Serial.print(retractDeg, 1);
+  Serial.print(F(",\"desync\":")); Serial.print(desyncPulses, 0);
+  Serial.print(F(",\"bump\":")); Serial.print(bumpPin);
+  Serial.print(F(",\"stalls\":")); Serial.print(stallCount);
   Serial.print(F(",\"driver_fb\":"));
   Serial.print(driverFeedbackSeen ? F("true") : F("false"));
   Serial.println(F(",\"zdir\":\"bigger_is_lower\"}"));
@@ -1204,6 +1321,19 @@ uint32_t planSyncMove(const long delta[3], float pathMm, uint16_t rpm[3], uint8_
     if (worst + 1e-6 < bestErr) { bestErr = worst; rpmM = cand; }
   }
 
+  // Плавность: у MKS обороты целые, и мотор, которому досталось 1 об/мин при
+  // доле 0.6…1.5, финиширует с ошибкой до 50 % по времени — платформа заметно
+  // «доворачивает» в конце. Значимым моторам (доля ≥ 15 % хода) даём не меньше
+  // 2 об/мин, поднимая при необходимости ведущий.
+  for (int i = 0; i < 3; i++) {
+    long d = labs(delta[i]);
+    if (d == 0 || maxDelta == 0) continue;
+    float share = (float)d / (float)maxDelta;
+    if (share >= 0.15) {
+      uint16_t needM = (uint16_t)ceilf(2.0 / share);
+      if (needM > rpmM && needM <= hi) rpmM = needM;       // не быстрее окна планировщика (feed × 1.3)
+    }
+  }
   for (int i = 0; i < 3; i++) {
     if (delta[i] == 0 || maxDelta == 0) { rpm[i] = rpmM; acc[i] = accForRamp(rpmM, rampMs); continue; }
     float r = (float)rpmM * (float)labs(delta[i]) / (float)maxDelta;
@@ -1236,7 +1366,10 @@ bool startCartesianMove(float x, float y, float z, int16_t id) {
   if (deadline < MOVE_TIME_MIN_MS) deadline = MOVE_TIME_MIN_MS;
   if (deadline > MOVE_TIME_MAX_MS) deadline = MOVE_TIME_MAX_MS;
 
-  for (int i = 0; i < 3; i++) { currentMotorPulses[i] = target[i]; fixOffset[i] = 0; }
+  for (int i = 0; i < 3; i++) {
+    moveDirSign[i] = (delta[i] > 0) - (delta[i] < 0);
+    currentMotorPulses[i] = target[i]; fixOffset[i] = 0;
+  }
   fixPass = 0;
   fixing = false;
 
@@ -1245,6 +1378,8 @@ bool startCartesianMove(float x, float y, float z, int16_t id) {
   moveDeadlineMs = moveStartMs + deadline;
   nextPollMs = moveStartMs + POLL_START_MS;
   lastFbSource = "driver";
+  shaftMaxDeg = 0.0;
+  for (int i = 0; i < 4; i++) guardHits[i] = 0;
 
   // паузы — чтобы ответ «поехал» одного драйвера не столкнулся с кадром другому
   sendMksAbsMove(1, currentMotorPulses[0], rpm[0], acc[0]); delay(BUS_GAP_MS);
@@ -1273,6 +1408,7 @@ void rawMoveMixed(long s1, long s2, long s3) {
 
   pendingMotors = 0b111;
   moveStartMs = millis();
+  for (int gi = 0; gi < 4; gi++) guardHits[gi] = 0;
   moveDeadlineMs = moveStartMs + estimateMoveMs(s1, s2, s3);
   nextPollMs = moveStartMs + POLL_START_MS;
   lastFbSource = "driver";
@@ -1298,6 +1434,7 @@ void rawMoveRelative(long s1, long s2, long s3) {
   if (s2) pendingMotors |= 2;
   if (s3) pendingMotors |= 4;
   moveStartMs = millis();
+  for (int gi = 0; gi < 4; gi++) guardHits[gi] = 0;
   moveDeadlineMs = moveStartMs + estimateMoveMs(s1, s2, s3);
   nextPollMs = moveStartMs + POLL_START_MS;
   lastFbSource = "driver";
@@ -1317,7 +1454,97 @@ void rawMoveRelative(long s1, long s2, long s3) {
   activeLast = true;
 }
 
+// Ошибка слежения вала пришла (0x39): считаем, не упёрлись ли
+void guardCheck(uint8_t addr) {
+  float errDeg = fabs((float)drvShaftErr[addr]) * 360.0 / 51200.0;
+  if (errDeg > shaftMaxDeg) shaftMaxDeg = errDeg;
+  if (!isMoving || !guardEnabled || stallActive) { guardHits[addr] = 0; return; }
+  if (errDeg > guardShaftDeg) {
+    if (++guardHits[addr] >= guardNeed) triggerStall(addr, errDeg, "shaft");
+  } else {
+    guardHits[addr] = 0;
+  }
+}
+
+/*
+ * УПОР. Стоп всем трём, снять защиту драйверов (если успела сработать),
+ * отвести плечи вверх на retractDeg, синхронизацию сбросить: где платформа
+ * теперь — плата не знает, дальше только setpos.
+ */
+void triggerStall(uint8_t addr, float errDeg, const char* why) {
+  if (stallActive) return;
+  stallCount++;
+  for (uint8_t a = 1; a <= 3; a++) { sendMksEStop(a); delay(BUS_GAP_MS); }
+  int16_t id = activeId;
+  queueClear();
+  isMoving = false;
+  settling = false;
+  fixing = false;
+  fixPass = 0;
+  pendingMotors = 0;
+  positionSynced = false;
+  activeId = -1;
+  activeLast = false;
+  for (int i = 0; i < 4; i++) guardHits[i] = 0;
+  setVacuum(false);
+
+  Serial.print(F("{\"event\":\"stall\",\"why\":\"")); Serial.print(why);
+  Serial.print(F("\",\"motor\":")); Serial.print(addr);
+  Serial.print(F(",\"shaft_err_deg\":")); Serial.print(errDeg, 2);
+  if (id >= 0) { Serial.print(F(",\"id\":")); Serial.print(id); }
+  Serial.print(F(",\"retract_deg\":")); Serial.print(retractDeg, 1);
+  Serial.println(F(",\"msg\":\"упор: стоп, плечи вверх, нужен setpos\"}"));
+
+  delay(150);                                         // дать драйверам встать после 0xF7
+  // Внутренняя цель драйвера убежала вперёд на величину ошибки; относительный ход
+  // от неё был бы «ещё туда же». Поэтому читаем ФАКТ по энкодеру (пока моторы стоят)
+  // и командуем абсолютно: факт минус отвод, в кадре драйвера (тики/5.12 = импульсы).
+  bool encOk = readEncoders();
+  for (uint8_t a = 1; a <= 3; a++) { sendMksSimple(a, 0x3D); delay(BUS_GAP_MS); }   // снять защиту, если сработала
+  delay(40);
+  if (!encOk) {
+    // без факта отводить нельзя: неизвестно, куда. Стоим, отчёт — сразу.
+    Serial.println(F("{\"event\":\"stall_done\",\"retracted\":false,\"msg\":\"энкодеры не прочитались — отвода нет, стоим\",\"synced\":false}"));
+    encEmittedValid = false;
+    shaftMaxDeg = 0.0;
+    return;
+  }
+  long p = lroundf(retractDeg * stepsPerDegree());
+  if (p < 1) p = 1;
+  for (uint8_t i = 0; i < 3; i++) {
+    long actual = lroundf((float)lastEnc[i] / ENC_TICKS_PER_PULSE);
+    // назад по пройденному пути этого мотора; если он в этом ходе стоял — вверх (от пола)
+    long back = moveDirSign[i] ? -moveDirSign[i] * p : -p * MOTOR_DIR_SIGN[i];
+    long target = actual + back;
+    currentMotorPulses[i] = target;                        // дальше raw-ходы считаются от факта, не от старой цели
+    fixOffset[i] = 0;
+    sendMksAbsMove(i + 1, target, RETRACT_RPM, accForRamp(RETRACT_RPM, RETRACT_RAMP_MS));
+    delay(BUS_GAP_MS);
+  }
+  float pps = (float)RETRACT_RPM * PULSES_PER_REV / 60.0;
+  stallRetractUntilMs = millis() + (uint32_t)((float)p / pps * 1000.0) + RETRACT_RAMP_MS * 2 + 500;
+  stallActive = true;
+  shaftMaxDeg = 0.0;
+}
+
+// Отвод закончился — читаем энкодеры и отчитываемся
+void serviceStall() {
+  if (!stallActive) return;
+  if ((int32_t)(millis() - stallRetractUntilMs) < 0) return;
+  stallActive = false;
+  readEncoders();
+  if (lastEncValid) {
+    for (int i = 0; i < 3; i++) { currentMotorPulses[i] = lroundf((float)lastEnc[i] / ENC_TICKS_PER_PULSE); restEnc[i] = lastEnc[i]; }
+    restEncValid = true;
+  }
+  Serial.print(F("{\"event\":\"stall_done\",\"count\":")); Serial.print(stallCount);
+  printEncFields();
+  Serial.println(F(",\"synced\":false}"));
+  encEmittedValid = false;
+}
+
 void hardStop() {
+  stallActive = false;
   sendMksEStop(1);
   sendMksEStop(2);
   sendMksEStop(3);
@@ -1674,6 +1901,10 @@ void processJsonCommand(const char* json) {
   }
 
   if (!strcmp(type, "stop") || !strcmp(type, "softstop")) { hardStop(); return; }
+  if (stallActive && strcmp(type, "info") && strcmp(type, "status") && strcmp(type, "drv")) {
+    emitError("BUSY_STALL", doc["id"] | -1);          // идёт отвод после упора — подожди stall_done
+    return;
+  }
 
   if (!strcmp(type, "speed") || !strcmp(type, "config")) {
     // GUI шлёт "speed", исходный скетч понимал только "maxSpeed" — принимаем оба
@@ -1705,6 +1936,25 @@ void processJsonCommand(const char* json) {
       float e = doc["errlimit"].as<float>();
       if (e >= 0.5 && e <= 200.0) posErrWarnPulses = e;
     }
+    if (!doc["guard"].isNull()) {                 // порог ошибки вала, °; 0 = сторож выключен
+      float g = doc["guard"].as<float>();
+      if (g >= 0.0 && g <= 90.0) { guardShaftDeg = g; guardEnabled = g > 0.0; }
+    }
+    if (!doc["retract"].isNull()) {
+      float r = doc["retract"].as<float>();
+      if (r >= 0.5 && r <= 20.0) retractDeg = r;
+    }
+    if (!doc["desync"].isNull()) {
+      float d = doc["desync"].as<float>();
+      if (d >= 5.0 && d <= 5000.0) desyncPulses = d;
+    }
+    if (!doc["bump"].isNull()) {
+      int b = doc["bump"].as<int>();
+      bool busy = (b == RS485_RX_PIN || b == RS485_TX_PIN || b == RS485_RTS_PIN || (b >= 6 && b <= 11) || b == 1 || b == 3
+                   || b == GRIPPER_PIN || b == VACUUM_PIN);
+      if (b == -1 || (b >= 0 && b <= 39 && !busy)) { bumpPin = (int8_t)b; bumpCount = 0; if (bumpPin >= 0) pinMode(bumpPin, INPUT_PULLUP); }
+      else emitError("BAD_BUMP_PIN", -1);
+    }
     if (doc["save"] | false) saveConfig();
     Serial.print(F("{\"status\":\"config_ok\",\"speed\":"));
     Serial.print(currentMaxSpeedRpm);
@@ -1715,6 +1965,10 @@ void processJsonCommand(const char* json) {
     Serial.print(F(",\"steps_per_deg\":")); Serial.print(stepsPerDegree(), 2);
     Serial.print(F(",\"verify\":")); Serial.print(verifyAfterMove ? F("true") : F("false"));
     Serial.print(F(",\"errlimit\":")); Serial.print(posErrWarnPulses, 1);
+    Serial.print(F(",\"guard\":")); Serial.print(guardEnabled ? guardShaftDeg : 0.0, 1);
+    Serial.print(F(",\"retract\":")); Serial.print(retractDeg, 1);
+    Serial.print(F(",\"desync\":")); Serial.print(desyncPulses, 0);
+    Serial.print(F(",\"bump\":")); Serial.print(bumpPin);
     Serial.print(F(",\"synced\":")); Serial.print(positionSynced ? F("true") : F("false"));
     Serial.println(F("}"));
     return;
@@ -1744,6 +1998,8 @@ void processJsonCommand(const char* json) {
     curPos.x = x; curPos.y = y; curPos.z = z;
     tarPos = curPos;
     positionSynced = true;
+    for (int i = 0; i < 3; i++) restEnc[i] = 0;     // счётчики только что обнулены — покой = ноль
+    restEncValid = true;
     isMoving = false;
     settling = false;
     fixing = false;

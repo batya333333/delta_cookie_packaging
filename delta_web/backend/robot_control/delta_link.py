@@ -130,6 +130,13 @@ class RobotState:
     err_limit_pulses: float = 4.0
     last_position_warning: str = ""
     autofix: bool = True           # плата докручивает промах после движения (3.2+)
+    guard_deg: float = 0.0         # сторож упора: порог ошибки вала, ° (3.5; 0 = выключен)
+    retract_deg: float = 3.0       # отвод плеч вверх после упора, ° плеча
+    desync_pulses: float = 20.0    # сдвиг валов в покое, при котором плата сбрасывает синхронизацию
+    bump_pin: int = -1             # GPIO концевика-бампера, −1 = нет
+    stalls: int = 0                # сколько упоров поймала плата с включения
+    shaft_max_deg: float = 0.0     # максимум ошибки вала за последнее движение (телеметрия сторожа)
+    last_stall: str = ""           # описание последнего упора
     fix_passes: int = 0            # сколько проходов подгона было в последнем done
     enc_live: bool = False         # последние энкодеры — из опроса в покое, не после движения
     motors_held: bool = True       # False после «отпустить моторы»: плечи можно двигать рукой
@@ -459,6 +466,15 @@ class DeltaLink:
             st.motors_held = bool(msg["held"])
         if "autofix" in msg and status in ("info", "config_ok"):
             st.autofix = bool(msg["autofix"])
+        if status in ("info", "config_ok"):
+            for key, attr, cast in (("guard", "guard_deg", float), ("retract", "retract_deg", float),
+                                    ("desync", "desync_pulses", float), ("bump", "bump_pin", int), ("stalls", "stalls", int)):
+                if key in msg:
+                    try: setattr(st, attr, cast(msg[key]))
+                    except (TypeError, ValueError): pass
+        if "shaft_max_deg" in msg:
+            try: st.shaft_max_deg = float(msg["shaft_max_deg"])
+            except (TypeError, ValueError): pass
 
         if isinstance(msg.get("enc"), list) and len(msg["enc"]) == 3:
             # done / verify / enc с энкодерами — считаем факт
@@ -497,6 +513,25 @@ class DeltaLink:
             self.ready.set()
         elif event == "step":
             st.moving = False
+        elif event in ("stall", "desync"):
+            # плата остановилась и забыла позу: всё, что ждало done, отпускаем с ошибкой
+            st.moving = False
+            st.synced = False
+            st.queue = 0
+            st.stalls = st.stalls + 1 if event == "stall" else st.stalls
+            st.last_stall = (f"упор ({msg.get('why', '?')}), мотор {msg.get('motor', '?')}, ошибка вала "
+                             f"{float(msg.get('shaft_err_deg', 0) or 0):.1f}°" if event == "stall"
+                             else f"валы сдвинулись в покое: мотор {msg.get('motor', '?')}, {float(msg.get('err_pulses', 0) or 0):.0f} имп")
+            self.last_error = "STALL" if event == "stall" else "DESYNC"
+            self.ready.set()
+            for pending in list(self._pending.values()):
+                pending.error = self.last_error
+                pending.event.set()
+            self._pending.clear()
+        elif event == "stall_done":
+            st.moving = False
+            st.synced = False
+            self.ready.set()
 
         if error:
             self.last_error = str(error)
@@ -744,6 +779,17 @@ class DeltaLink:
             payload["errlimit"] = float(err_limit_pulses)
         if autofix is not None:
             payload["autofix"] = bool(autofix)
+        return self.send(payload, with_id=False)
+
+    def set_guard(self, guard_deg: Optional[float] = None, retract_deg: Optional[float] = None,
+                  desync_pulses: Optional[float] = None, bump_pin: Optional[int] = None, save: bool = False) -> Optional[int]:
+        """Сторож упора (прошивка 3.5): порог ошибки вала (0 = выкл), отвод, порог рассинхрона, пин бампера."""
+        payload: dict = {"type": "config"}
+        if guard_deg is not None: payload["guard"] = float(guard_deg)
+        if retract_deg is not None: payload["retract"] = float(retract_deg)
+        if desync_pulses is not None: payload["desync"] = float(desync_pulses)
+        if bump_pin is not None: payload["bump"] = int(bump_pin)
+        if save: payload["save"] = True
         return self.send(payload, with_id=False)
 
     def enable_motors(self, on: bool) -> Optional[int]:

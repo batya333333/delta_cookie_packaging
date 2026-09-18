@@ -76,6 +76,21 @@ class Handler(BaseHTTPRequestHandler):
             return self._sse()
         if path == "/video":
             return self._mjpeg()
+        if path == "/hand_video":
+            return self._mjpeg(self.app.hand.latest_jpeg)
+        if path in ("/frame.jpg", "/raw.jpg", "/hand.jpg"):
+            jpeg = (self.app.latest_jpeg() if path == "/frame.jpg" else
+                    self.app.latest_raw_jpeg() if path == "/raw.jpg" else self.app.hand.latest_jpeg())
+            if jpeg is None:
+                self.send_error(503, "нет кадра")
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(len(jpeg)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(jpeg)
+            return
         self.send_error(404)
 
     def do_POST(self) -> None:
@@ -133,7 +148,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(f"event: {kind}\ndata: {payload}\n\n".encode("utf-8"))
         self.wfile.flush()
 
-    def _mjpeg(self) -> None:
+    def _mjpeg(self, source=None) -> None:
+        source = source or self.app.latest_jpeg
         boundary = "frame"
         try:
             self.send_response(200)
@@ -143,7 +159,7 @@ class Handler(BaseHTTPRequestHandler):
             last_frame = None
             period = 1.0 / MJPEG_FPS
             while True:
-                jpeg = self.app.latest_jpeg()
+                jpeg = source()
                 if jpeg is None or jpeg is last_frame:
                     time.sleep(period)
                     if jpeg is None:

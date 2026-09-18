@@ -30,6 +30,8 @@ from robot_control.calibration import CalPoint, ZCalibration
 from robot_control.cam_calib import CamCalibration, CamPoint
 from computer_vision.vision_engine import HudInfo, VisionConfig, VisionEngine, available_models
 from computer_vision.compute_device import detect_devices
+from computer_vision.hand_cam import HandCam
+from computer_vision.platform_mark import find_mark
 
 VISION_EVENT_PERIOD = 0.10      # с — как часто слать детекции в браузер
 JPEG_QUALITY = 78
@@ -57,6 +59,15 @@ class RobotApp:
         # привязка камеры к роботу — переживает перезапуск
         self.cam_cal_path = Path(__file__).resolve().parent.parent / "camera_robot.json"
         self.cam_cal = CamCalibration.load(self.cam_cal_path)
+        self.hand = HandCam(Path(__file__).resolve().parent.parent / "hand_cam.json")
+        self.hand_cfg = {"camera": 1, "step_mm": 10.0, "tol_mm": 1.5, "max_iter": 3,
+                         "detector": "color", "model": "", "conf": 0.25}
+        # автодоводка: держать печенье под инструментом и при попадании в центр опускаться
+        self.hand_auto = {"on": False, "action": "descend", "state": "off", "gain": 1.0, "miss": None, "note": ""}
+        self._hand_auto_stop = threading.Event()
+        self.params_path = Path(__file__).resolve().parent.parent / "pick_params.json"
+        self._load_params()
+        self.picker.aligner = self._hand_aligner
 
         self._clients: list[queue.Queue] = []
         self._clients_lock = threading.Lock()
@@ -70,6 +81,11 @@ class RobotApp:
         self._cv_commands: queue.Queue = queue.Queue()
         self._frame_lock = threading.Lock()
         self._jpeg: Optional[bytes] = None
+        self._raw_jpeg: Optional[bytes] = None
+        self._raw_frame = None                 # последний сырой кадр верхней камеры (ndarray)
+        # наведение по верхней камере: параллакс метки по высоте (px на мм Z) и состояние
+        self.top_servo = {"v_px_per_mm": None, "z_floor": None, "on": False, "state": "off", "note": "", "mark": None}
+        self._top_servo_stop = threading.Event()
         self._dets: list = []
         self._fps = 0.0
         self._last_vision_emit = 0.0
@@ -134,6 +150,26 @@ class RobotApp:
                 self.toast("Плата ждёт SetPos — координатные команды отклоняются", "warn")
             elif msg["error"] == "BAD_LIMITS":
                 self.toast("Плата не приняла границы: X/Y 1…1500, каждая Z-граница 50…2500, угол мин < макс", "crit")
+        ev = msg.get("event")
+        if ev == "stall":
+            st = self.link.state
+            self._log("er", f"УПОР: {st.last_stall}. Плата остановила моторы и отводит плечи вверх на {msg.get('retract_deg', '?')}°; синхронизация сброшена")
+            self.toast(f"Упор! {st.last_stall}. Плечи отведены вверх, нужен SetPos", "crit")
+            self._abort_automation("упор")
+        elif ev == "desync":
+            st = self.link.state
+            self._log("wa", f"Рассинхрон: {st.last_stall}")
+            self.toast("Валы сдвинулись в покое (рукой или перезагрузка драйверов) — плата сбросила синхронизацию, нужен SetPos", "warn")
+            self._abort_automation("рассинхрон")
+        elif ev == "stall_done":
+            ang = msg.get("ang")
+            self._log("ap", f"Отвод после упора закончен; плечи по энкодерам: {ang}")
+        elif ev == "done" and "shaft_max_deg" in msg:
+            try:
+                if float(msg["shaft_max_deg"]) > 0.5 * max(self.link.state.guard_deg, 0.1):
+                    self._log("wa", f"Ошибка вала за ход {float(msg['shaft_max_deg']):.2f}° — близко к порогу сторожа {self.link.state.guard_deg:.1f}°")
+            except (TypeError, ValueError):
+                pass
         if msg.get("warn") == "POSITION_ERROR":
             text = self.link.state.last_position_warning
             after = msg.get("after_fix")
@@ -294,8 +330,362 @@ class RobotApp:
                 "infer_ms": round(eng.inference_ms, 1) if eng else 0.0, "fps": round(self._fps, 1),
                 "total": eng.tracker.total if eng else 0, "dets": self._dets_json(),
                 "cal": self.cam_cal.describe(),
+                "hand": self._hand_json(),
+                "top": self._top_json(),
                 "devices": [dataclasses.asdict(d) for d in detect_devices()],
                 "models": list(available_models())}
+
+    # ---------- параметры захвата живут в файле, а не только в памяти
+    PARAM_FIELDS = ("z_approach", "z_pick", "drop_x", "drop_y", "drop_z", "use_vacuum", "firmware_cycle", "align_before_pick")
+
+    def _load_params(self) -> None:
+        try:
+            data = json.loads(self.params_path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        for k in self.PARAM_FIELDS:
+            if k in data:
+                setattr(self.pick_cfg, k, data[k])
+        for k in ("xy_limit_mm", "min_conf"):
+            if k in data:
+                setattr(self.auto_cfg, k, float(data[k]))
+        for k in ("camera", "step_mm", "tol_mm", "max_iter", "detector", "model", "conf"):
+            if k in data.get("hand", {}):
+                self.hand_cfg[k] = data["hand"][k]
+        if data.get("hand", {}).get("auto_action") in ("descend", "pick", "hold"):
+            self.hand_auto["action"] = data["hand"]["auto_action"]
+        top = data.get("top") or {}
+        if isinstance(top.get("v_px_per_mm"), list) and len(top["v_px_per_mm"]) == 2:
+            self.top_servo["v_px_per_mm"] = [float(v) for v in top["v_px_per_mm"]]
+        if top.get("z_floor") is not None:
+            self.top_servo["z_floor"] = float(top["z_floor"])
+
+    def _save_params(self) -> None:
+        data = {k: getattr(self.pick_cfg, k) for k in self.PARAM_FIELDS}
+        data["xy_limit_mm"] = self.auto_cfg.xy_limit_mm
+        data["min_conf"] = self.auto_cfg.min_conf
+        data["hand"] = dict(self.hand_cfg, auto_action=self.hand_auto["action"])
+        data["top"] = {"v_px_per_mm": self.top_servo.get("v_px_per_mm"), "z_floor": self.top_servo.get("z_floor")}
+        try:
+            self.params_path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+        except Exception as exc:
+            self._log("wa", f"Параметры не сохранились: {exc}")
+
+    def _hand_json(self) -> dict:
+        h = self.hand
+        return {"on": h.on, "camera": h.index if h.on else self.hand_cfg["camera"],
+                "busy": h.busy, "error": h.error, "last": h.last, "cal": h.cal.describe(),
+                "step_mm": self.hand_cfg["step_mm"], "tol_mm": self.hand_cfg["tol_mm"],
+                "frame": [h.frame_w, h.frame_h], "auto": dict(self.hand_auto),
+                "detector": {"mode": h.detector, "model": h.yolo_name, "conf": h.yolo_conf, "device": h.yolo_device,
+                             "error": h.yolo_error, "models": list(available_models().keys())}}
+
+    def _apply_hand_detector(self) -> None:
+        mode = str(self.hand_cfg.get("detector") or "color")
+        name = str(self.hand_cfg.get("model") or "")
+        models = available_models()
+        if mode in ("yolo", "auto"):
+            if not name or name not in models:
+                name = next(iter(models), "")
+                self.hand_cfg["model"] = name
+            if not name:
+                raise CommandError("В папке models/ нет весов — положи best.pt в models/<имя>/")
+            # нижняя камера считает на CPU: две модели на MPS из разных потоков роняют процесс
+            self.hand.set_detector(mode, model_name=name, model_path=models[name],
+                                   conf=float(self.hand_cfg.get("conf") or 0.25), device="cpu")
+        else:
+            self.hand.set_detector("color", conf=float(self.hand_cfg.get("conf") or 0.25))
+
+    def cmd_hand_detector(self, a: dict) -> dict:
+        """Детектор для камеры платформы: color | yolo | auto, модель — папка в models/."""
+        mode = str(a.get("mode") or self.hand_cfg.get("detector") or "color")
+        if mode not in ("color", "yolo", "auto"):
+            raise CommandError("детектор: color | yolo | auto")
+        if a.get("model") not in (None, ""):
+            self.hand_cfg["model"] = str(a["model"])
+        if a.get("conf") not in (None, ""):
+            self.hand_cfg["conf"] = self._num(a, "conf")
+        self.hand_cfg["detector"] = mode
+        try:
+            self._apply_hand_detector()
+        except CommandError:
+            raise
+        except Exception as exc:
+            raise CommandError(f"Модель не загрузилась: {exc}")
+        self._save_params()
+        h = self.hand
+        self._log("ap", f"Детектор камеры платформы: {mode}" + (f", модель {h.yolo_name} на {h.yolo_device}" if mode != "color" else ""))
+        self.emit("vision", self._vision_json())
+        return self._hand_json()
+
+    # ---------- автодоводка (фоновый цикл)
+    def cmd_hand_auto(self, a: dict) -> dict:
+        on = bool(a.get("on"))
+        action = str(a.get("action") or self.hand_auto["action"])
+        if action not in ("descend", "pick", "hold"):
+            raise CommandError("action: descend | pick | hold")
+        self.hand_auto["action"] = action
+        self._save_params()
+        if on:
+            self._require_synced()
+            if not self.hand.on:
+                raise CommandError("Сначала включи камеру платформы")
+            if not self.hand.cal.ok:
+                raise CommandError("Камера платформы не откалибрована — нажми «калибровать»")
+            if self.hand_auto["on"]:
+                return self._hand_json()
+            self._hand_auto_stop.clear()
+            self.hand_auto.update(on=True, state="search", gain=1.0, miss=None, note="")
+            threading.Thread(target=self._hand_auto_loop, daemon=True, name="hand-auto").start()
+            self._log("ap", f"Автодоводка включена: после центра — {action}")
+        else:
+            self._hand_auto_stop.set()
+            self.hand_auto.update(on=False, state="off", note="")
+            self._log("ap", "Автодоводка выключена")
+        self.emit("vision", self._vision_json())
+        return self._hand_json()
+
+    def _hand_auto_loop(self) -> None:
+        """
+        Цикл: кадр → промах → сдвиг, пока промах не станет меньше допуска два раза
+        подряд; тогда действие (спуск / захват / стоять). Шаг адаптивный: если после
+        сдвига печенье уехало в кадре меньше ожидаемого (наклон платформы, люфт),
+        следующий шаг увеличивается, и наоборот.
+        """
+        A = self.hand_auto; stop = self._hand_auto_stop; h = self.hand
+        tol = float(self.hand_cfg["tol_mm"])
+        centered = 0; prev = None; down_since = None
+        def set_state(st, note=""):
+            A["state"] = st; A["note"] = note
+            self.emit("vision", self._vision_json())
+        try:
+            while not stop.is_set():
+                st = self.link.state
+                if not self.link.connected or not st.synced or self.picker.is_busy() or h.busy or not h.on:
+                    stop.wait(0.5); continue
+                if st.moving:
+                    stop.wait(0.2); continue
+                z_top = float(self.pick_cfg.z_approach)
+                if A["state"] == "down":
+                    # стоим внизу: ждём, пока печенье заберут / мода выключится / прошло 4 с при действии descend
+                    if A["action"] == "descend" and down_since and time.time() - down_since > 4.0:
+                        self.link.move(st.x, st.y, z_top, wait=True, timeout=20)
+                        set_state("search", "поднялся, жду печенье"); centered = 0; prev = None
+                        # ждём, пока это печенье уйдёт из-под камеры (иначе будем опускаться на него снова)
+                        t0 = time.time()
+                        while not stop.is_set() and time.time() - t0 < 30:
+                            info = h.analyze_stable(settle=0.5)
+                            if not info or not info.get("found"): break
+                            stop.wait(0.5)
+                    else:
+                        stop.wait(0.5)
+                    continue
+                info = h.analyze_stable(settle=0.3 if prev is None else 1.0)
+                if not info or not info.get("found"):
+                    centered = 0; prev = None
+                    set_state("search", "печенья под камерой нет"); stop.wait(0.5); continue
+                if abs(st.z - z_top) > 2:
+                    self.link.move(st.x, st.y, z_top, wait=True, timeout=20); prev = None; continue
+                dx, dy = info["dx_mm"], info["dy_mm"]; miss = (dx * dx + dy * dy) ** 0.5
+                A["miss"] = round(miss, 1)
+                if prev is not None:
+                    # адаптация усиления: ожидали, что промах уменьшится на сделанный шаг
+                    exp_dx, exp_dy = prev["step"]
+                    got = ((prev["dx"] - dx) * exp_dx + (prev["dy"] - dy) * exp_dy)
+                    want = exp_dx * exp_dx + exp_dy * exp_dy
+                    if want > 1e-6:
+                        ratio = got / want                    # 1 = как ожидали, 0 = не сдвинулось
+                        if ratio < 0.3: A["gain"] = min(A["gain"] * 1.5, 3.0)
+                        elif ratio > 1.5: A["gain"] = max(A["gain"] / 1.4, 0.3)
+                        else: A["gain"] = max(0.3, min(3.0, A["gain"] * (1 / max(ratio, 0.5)) ** 0.5))
+                if miss <= tol:
+                    centered += 1; prev = None
+                    set_state("centered", f"в центре, промах {miss:.1f} мм ({centered}/2)")
+                    if centered < 2:
+                        stop.wait(0.3); continue
+                    # действие
+                    if A["action"] == "hold":
+                        stop.wait(0.5); continue
+                    if A["action"] == "descend":
+                        set_state("down", f"спуск на z {self.pick_cfg.z_pick:.0f}")
+                        self.link.move(st.x, st.y, float(self.pick_cfg.z_pick), wait=True, timeout=20)
+                        down_since = time.time(); self._log("ap", f"Автодоводка: центр, спуск в ({st.x:+.1f}, {st.y:+.1f})")
+                        continue
+                    if A["action"] == "pick":
+                        set_state("down", "цикл захвата")
+                        self._log("ap", f"Автодоводка: центр, захват в ({st.x:+.1f}, {st.y:+.1f})")
+                        self.picker.start(st.x, st.y, None, skip_align=True)
+                        while not stop.is_set() and self.picker.is_busy(): stop.wait(0.3)
+                        set_state("search", "цикл завершён, жду печенье"); centered = 0; prev = None
+                        continue
+                centered = 0
+                k = A["gain"]; step = min(miss * k, 30.0) / miss
+                sx, sy = dx * step, dy * step
+                set_state("align", f"промах {miss:.1f} мм, сдвиг ({sx:+.1f}, {sy:+.1f}), усиление {k:.2f}")
+                prev = {"dx": dx, "dy": dy, "step": (sx, sy)}
+                self.link.move(st.x + sx, st.y + sy, z_top, wait=True, timeout=20)
+        except Exception as exc:
+            self._log("er", f"Автодоводка: {exc}")
+        finally:
+            A.update(on=False, state="off")
+            self.emit("vision", self._vision_json())
+
+    # ---------- камера на платформе: доводка
+    def _hand_align_run(self, x: float, y: float, z: float, max_time: float = 25.0) -> Optional[tuple[float, float]]:
+        """
+        Доводка по камере платформы с адаптивным усилением: сдвиг = промах × усиление;
+        если печенье в кадре уехало меньше ожидаемого (наклон, люфт), усиление растёт.
+        Успех — промах меньше допуска два раза подряд. None — печенья не видно или
+        не сошлось за max_time.
+        """
+        h = self.hand
+        if not h.cal.ok:
+            raise CommandError("Камера платформы не откалибрована — нажми «Калибровать»")
+        if abs(z - h.cal.z_cal) > 8:
+            self._log("wa", f"Доводка на z={z:.0f}, а калибровка была на z={h.cal.z_cal:.0f}: масштаб приблизительный")
+        tol = float(self.hand_cfg["tol_mm"]); gain = 1.0; prev = None; centered = 0
+        t0 = time.time(); i = 0
+        while time.time() - t0 < max_time:
+            info = h.analyze_stable(settle=0.3 if prev is None else 1.0)
+            if not info or not info.get("found"):
+                self._log("wa", "Доводка: печенье не видно в кадре камеры платформы")
+                return None
+            dx, dy = info["dx_mm"], info["dy_mm"]; miss = (dx * dx + dy * dy) ** 0.5
+            if prev is not None:
+                ex, ey = prev["step"]; want = ex * ex + ey * ey
+                if want > 1e-6:
+                    ratio = ((prev["dx"] - dx) * ex + (prev["dy"] - dy) * ey) / want
+                    if ratio < 0.3: gain = min(gain * 1.5, 3.0)
+                    elif ratio > 1.5: gain = max(gain / 1.4, 0.3)
+                    else: gain = max(0.3, min(3.0, gain * (1 / max(ratio, 0.5)) ** 0.5))
+            self._log("ap", f"Доводка {i}: промах {miss:.1f} мм ({dx:+.1f}, {dy:+.1f}), усиление {gain:.2f}" + ("  обрезано краем кадра" if info.get("cut") else ""))
+            if miss <= tol:
+                centered += 1; prev = None
+                if centered >= 2:
+                    return (x, y)
+                time.sleep(0.3); continue
+            centered = 0
+            step = min(miss * gain, 30.0) / miss
+            sx, sy = dx * step, dy * step
+            prev = {"dx": dx, "dy": dy, "step": (sx, sy)}
+            x, y = x + sx, y + sy
+            if not self.link.move(x, y, z, wait=True, timeout=15):
+                raise CommandError("Робот не подтвердил сдвиг доводки")
+            i += 1
+        self._log("wa", f"Доводка: не сошлась за {max_time:.0f} с, беру текущую точку")
+        return (x, y)
+
+    def _hand_aligner(self, x: float, y: float, done: Callable) -> None:
+        """Вызывается автоматом захвата: доводка в фоне, результат — в done."""
+        def worker():
+            self.hand.busy = "align"
+            try:
+                res = self._hand_align_run(x, y, self.pick_cfg.z_approach)
+            except Exception as exc:
+                self._log("er", f"Доводка: {exc}")
+                res = None
+            finally:
+                self.hand.busy = None
+                self.emit("vision", self._vision_json())
+            done(res)
+        threading.Thread(target=worker, daemon=True, name="hand-align").start()
+
+    def cmd_hand_start(self, a: dict) -> dict:
+        cam = int(self._num(a, "camera", self.hand_cfg["camera"]))
+        self.hand_cfg["camera"] = cam
+        self._save_params()
+        try:
+            self.hand.start(cam)
+        except Exception as exc:
+            raise CommandError(str(exc))
+        try:
+            self._apply_hand_detector()          # детектор из настроек (цвет / YOLO)
+        except Exception as exc:
+            self._log("wa", f"Детектор камеры платформы из настроек не загрузился: {exc}")
+        self.hand.analyze()
+        self._log("ap", f"Камера платформы: индекс {cam}, {self.hand.frame_w}×{self.hand.frame_h}")
+        self.emit("vision", self._vision_json())
+        return self._hand_json()
+
+    def cmd_hand_stop(self, a: dict) -> dict:
+        self.hand.stop()
+        self.emit("vision", self._vision_json())
+        return self._hand_json()
+
+    def cmd_hand_params(self, a: dict) -> dict:
+        for key in ("step_mm", "tol_mm", "max_iter"):
+            if a.get(key) not in (None, ""):
+                self.hand_cfg[key] = self._num(a, key)
+        if a.get("tool_x") not in (None, "") and a.get("tool_y") not in (None, ""):
+            self.hand.set_tool_px(self._num(a, "tool_x"), self._num(a, "tool_y"))
+        self._save_params()
+        self.emit("vision", self._vision_json())
+        return self._hand_json()
+
+    def cmd_hand_snapshot(self, a: dict) -> dict:
+        if not self.hand.on:
+            raise CommandError("Камера платформы выключена")
+        info = self.hand.analyze()
+        self.emit("vision", self._vision_json())
+        return {"last": info}
+
+    def cmd_hand_calibrate(self, a: dict) -> dict:
+        self._require_synced()
+        if not self.hand.on:
+            raise CommandError("Сначала включи камеру платформы")
+        if self.link.state.moving or self.picker.is_busy() or self.hand.busy:
+            raise CommandError("Робот занят — дождись остановки")
+        st = self.link.state
+        x0, y0, z0 = st.x, st.y, st.z
+        step = float(self.hand_cfg["step_mm"])
+        def move_rel(dx, dy):
+            if not self.link.move(x0 + dx, y0 + dy, z0, wait=True, timeout=15):
+                raise RuntimeError("робот не подтвердил сдвиг")
+        def worker():
+            self.hand.busy = "cal"
+            try:
+                d = self.hand.calibrate(move_rel, step, z0)
+                self.toast(f"Камера платформы: {d['px_per_mm']} px/мм, поворот {d['angle_deg']:+.0f}°" + (", зеркально" if d["mirrored"] else "") + f", z={d['z_cal']:.0f}", "ok")
+                self._log("ap", f"Камера платформы откалибрована: {d}")
+            except Exception as exc:
+                self.toast(f"Калибровка камеры платформы: {exc}", "crit")
+                self._log("er", f"Калибровка камеры платформы: {exc}")
+            finally:
+                try:
+                    self.link.move(x0, y0, z0, wait=True, timeout=15)
+                except Exception:
+                    pass
+                self.hand.busy = None
+                self.emit("vision", self._vision_json())
+        threading.Thread(target=worker, daemon=True, name="hand-cal").start()
+        self.emit("vision", self._vision_json())
+        return {"started": True}
+
+    def cmd_hand_align(self, a: dict) -> dict:
+        self._require_synced()
+        if not self.hand.on:
+            raise CommandError("Сначала включи камеру платформы")
+        if self.link.state.moving or self.picker.is_busy() or self.hand.busy:
+            raise CommandError("Робот занят — дождись остановки")
+        st = self.link.state
+        x0, y0, z0 = st.x, st.y, st.z
+        def worker():
+            self.hand.busy = "align"
+            try:
+                res = self._hand_align_run(x0, y0, z0)
+                if res is None:
+                    self.toast("Доводка: печенье не видно", "warn")
+                else:
+                    self.toast(f"Доводка: робот в ({res[0]:+.1f}, {res[1]:+.1f})", "ok")
+            except Exception as exc:
+                self.toast(f"Доводка: {exc}", "crit")
+                self._log("er", f"Доводка: {exc}")
+            finally:
+                self.hand.busy = None
+                self.emit("vision", self._vision_json())
+        threading.Thread(target=worker, daemon=True, name="hand-align").start()
+        self.emit("vision", self._vision_json())
+        return {"started": True}
 
     def _cal_json(self) -> dict:
         res = self.cal.result
@@ -528,6 +918,40 @@ class RobotApp:
         self.link.verify()
         return {}
 
+    def _abort_automation(self, why: str) -> None:
+        """После упора/рассинхрона никакая автоматика продолжать не должна."""
+        try:
+            if self.auto_cfg.mode != "off":
+                self.auto_cfg.mode = "off"
+                self._log("ap", f"Авто-режим выключен: {why}")
+            if self.picker.is_busy():
+                self.picker.abort()
+                self._log("ap", f"Цикл захвата прерван: {why}")
+            if self.hand_auto.get("on"):
+                self._hand_auto_stop.set()
+                self.hand_auto.update(on=False, state="off", note=why)
+            if self.top_servo.get("on"):
+                self._top_servo_stop.set()
+        except Exception:
+            pass
+        self.emit("state", self._state_json())
+
+    def cmd_guard(self, a: dict) -> dict:
+        """Сторож упора в прошивке 3.5."""
+        self._require_connected()
+        g = self._num(a, "guard") if a.get("guard") not in (None, "") else None
+        r = self._num(a, "retract") if a.get("retract") not in (None, "") else None
+        d = self._num(a, "desync") if a.get("desync") not in (None, "") else None
+        b = int(self._num(a, "bump")) if a.get("bump") not in (None, "") else None
+        if g is not None and not (0 <= g <= 90):
+            raise CommandError("Порог сторожа: 0 (выкл) … 90°")
+        if r is not None and not (0.5 <= r <= 20):
+            raise CommandError("Отвод: 0.5 … 20°")
+        if d is not None and not (5 <= d <= 5000):
+            raise CommandError("Рассинхрон: 5 … 5000 имп")
+        self.link.set_guard(g, r, d, b, save=bool(a.get("save")))
+        return {}
+
     def cmd_set_verify(self, a: dict) -> dict:
         self._require_connected()
         lim = a.get("err_limit")
@@ -738,7 +1162,7 @@ class RobotApp:
                 self.toast("Зрение не запустилось: " + str(exc).split("\n")[0], "crit")
                 self.emit("vision", self._vision_json())
                 return
-            engine.set_robot_map(self.cam_cal.matrix)
+            engine.set_robot_map(self.cam_cal.map_matrix())
             self.engine = engine
             self.vision_starting = False
             self._cv_stop.clear()
@@ -832,9 +1256,15 @@ class RobotApp:
                 continue
             misses = 0
             ok, buf = cv2.imencode(".jpg", vf.image, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
+            ok_raw, buf_raw = (cv2.imencode(".jpg", vf.raw, [cv2.IMWRITE_JPEG_QUALITY, 92])
+                               if vf.raw is not None else (False, None))
             with self._frame_lock:
                 if ok:
                     self._jpeg = buf.tobytes()
+                if ok_raw:
+                    self._raw_jpeg = buf_raw.tobytes()
+                if vf.raw is not None:
+                    self._raw_frame = vf.raw
                 self._dets = vf.detections
                 self._fps = vf.fps
             try:
@@ -885,6 +1315,152 @@ class RobotApp:
         with self._frame_lock:
             return self._jpeg
 
+    def latest_raw_jpeg(self) -> Optional[bytes]:
+        with self._frame_lock:
+            return self._raw_jpeg
+
+    def latest_raw_frame(self):
+        with self._frame_lock:
+            return self._raw_frame
+
+    # ---------- наведение по верхней камере (метка платформы над печеньем)
+    def _mark_px(self, near=None, tries: int = 3) -> Optional[tuple]:
+        """Центр жёлтой метки платформы в кадре верхней камеры (среднее по нескольким кадрам)."""
+        pts = []
+        for _ in range(tries):
+            fr = self.latest_raw_frame()
+            if fr is not None:
+                m = find_mark(fr, near)
+                if m:
+                    pts.append((m["cx"], m["cy"])); near = (m["cx"], m["cy"])
+            time.sleep(0.15)
+        if not pts:
+            return None
+        return (sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts))
+
+    def _top_json(self) -> dict:
+        t = self.top_servo
+        return {"on": t["on"], "state": t["state"], "note": t["note"], "mark": t["mark"],
+                "v_px_per_mm": t["v_px_per_mm"], "z_floor": t["z_floor"]}
+
+    def cmd_top_parallax(self, a: dict) -> dict:
+        """Замер параллакса: поднимаем платформу на dz и смотрим, на сколько px уехала метка."""
+        self._require_synced()
+        if not self._cv_alive():
+            raise CommandError("Зрение не запущено")
+        st = self.link.state
+        if st.moving or self.picker.is_busy():
+            raise CommandError("Робот занят — дождись остановки")
+        dz = float(self._num(a, "dz", 40.0))
+        if a.get("z_floor") not in (None, ""):
+            self.top_servo["z_floor"] = self._num(a, "z_floor")
+        x0, y0, z0 = st.x, st.y, st.z
+        def worker():
+            self.top_servo.update(on=True, state="parallax", note="замер параллакса")
+            try:
+                time.sleep(1.0)
+                p0 = self._mark_px()
+                if p0 is None: raise CommandError("метка платформы не видна")
+                if not self.link.move(x0, y0, z0 - dz, wait=True, timeout=60): raise CommandError("робот не подтвердил подъём")
+                time.sleep(1.2); p1 = self._mark_px(near=p0)
+                if not self.link.move(x0, y0, z0, wait=True, timeout=60): raise CommandError("робот не подтвердил возврат")
+                if p1 is None: raise CommandError("метка платформы не видна после подъёма")
+                v = ((p1[0] - p0[0]) / (-dz), (p1[1] - p0[1]) / (-dz))     # px на мм увеличения Z (вниз)
+                self.top_servo["v_px_per_mm"] = [round(v[0], 4), round(v[1], 4)]
+                self._save_params()
+                self._log("ap", f"Параллакс метки: {v[0]:+.3f}, {v[1]:+.3f} px/мм (подъём на {dz:.0f} мм сдвинул метку на {p1[0]-p0[0]:+.1f}, {p1[1]-p0[1]:+.1f} px)")
+                self.toast(f"Параллакс: {v[0]:+.3f} / {v[1]:+.3f} px на мм высоты", "ok")
+            except Exception as exc:
+                self._log("er", f"Параллакс: {exc}"); self.toast(f"Параллакс: {exc}", "crit")
+            finally:
+                self.top_servo.update(on=False, state="off", note="")
+                self.emit("vision", self._vision_json())
+        threading.Thread(target=worker, daemon=True, name="top-parallax").start()
+        return {"started": True}
+
+    def cmd_top_align(self, a: dict) -> dict:
+        """Навести платформу над печеньем замкнутым контуром по верхней камере."""
+        self._require_synced()
+        if not self._cv_alive():
+            raise CommandError("Зрение не запущено")
+        d = self._det_by_id(a)
+        st = self.link.state
+        if st.moving or self.picker.is_busy() or self.top_servo["on"]:
+            raise CommandError("Робот занят — дождись остановки")
+        z = float(self._num(a, "z", st.z))
+        self._check_point(st.x, st.y, z)
+        det_id = d.id
+        tol_px = float(self._num(a, "tol_px", 3.0)); max_iter = int(self._num(a, "max_iter", 6))
+        self._top_servo_stop.clear()
+        def worker():
+            self.top_servo.update(on=True, state="align", note=f"ID {det_id}")
+            try:
+                res = self._top_align_run(det_id, z, tol_px, max_iter)
+                if res is None:
+                    self.toast(f"Наведение над ID {det_id}: не сошлось", "warn")
+                else:
+                    self.toast(f"Платформа над ID {det_id}: ({res[0]:+.1f}, {res[1]:+.1f}), остаток {res[2]:.1f} px", "ok")
+            except Exception as exc:
+                self._log("er", f"Наведение: {exc}"); self.toast(f"Наведение: {exc}", "crit")
+            finally:
+                self.top_servo.update(on=False, state="off", note="")
+                self.emit("vision", self._vision_json())
+        threading.Thread(target=worker, daemon=True, name="top-align").start()
+        return {"started": True}
+
+    def _top_align_run(self, det_id: int, z: float, tol_px: float, max_iter: int):
+        st = self.link.state
+        v = self.top_servo.get("v_px_per_mm") or [0.0, 0.0]
+        z_floor = self.top_servo.get("z_floor")
+        if z_floor is None:
+            z_floor = float(self.pick_cfg.z_pick)
+        # линейная часть привязки: мм робота на мм камеры; мм камеры на px — масштаб движка
+        m = self.cam_cal.matrix
+        A = [[m[0][0], m[0][1]], [m[1][0], m[1][1]]]
+        try:
+            mm_per_px = self.engine.cfg.camera_height_mm * 1.2 / self.engine.cfg.frame_width
+        except Exception:
+            mm_per_px = 0.75
+        x, y = st.x, st.y
+        near = None; best = None
+        for it in range(max_iter + 1):
+            if self._top_servo_stop.is_set():
+                return best
+            time.sleep(1.2 if it else 0.6)
+            det = next((d for d in self._dets if d.id == det_id), None)
+            if det is None:
+                self._log("wa", f"Наведение: печенье ID {det_id} пропало из кадра"); return best
+            mark = self._mark_px(near=near)
+            if mark is None:
+                self._log("wa", "Наведение: метка платформы не видна"); return best
+            near = mark; self.top_servo["mark"] = [round(mark[0], 1), round(mark[1], 1)]
+            # где должна быть метка, когда платформа над печеньем: печенье минус параллакс на разницу высот
+            exp = (det.x_px - v[0] * (z_floor - z), det.y_px - v[1] * (z_floor - z))
+            err = (exp[0] - mark[0], exp[1] - mark[1]); e = (err[0] ** 2 + err[1] ** 2) ** 0.5
+            if best is None or e < best[2]:
+                best = (x, y, e)
+            self._log("ap", f"Наведение {it}: метка ({mark[0]:.0f},{mark[1]:.0f}), цель ({exp[0]:.0f},{exp[1]:.0f}), промах {err[0]:+.0f}/{err[1]:+.0f} px")
+            self.top_servo["note"] = f"ID {det_id}: промах {e:.0f} px"
+            self.emit("vision", self._vision_json())
+            if e <= tol_px or it == max_iter:
+                return best
+            cx_mm, cy_mm = err[0] * mm_per_px, err[1] * mm_per_px          # в «мм камеры»
+            dx = A[0][0] * cx_mm + A[0][1] * cy_mm
+            dy = A[1][0] * cx_mm + A[1][1] * cy_mm
+            n = (dx * dx + dy * dy) ** 0.5
+            k = 0.7 if it == 0 else 0.85
+            if n > 25.0:
+                k *= 25.0 / n
+            x, y = x + dx * k, y + dy * k
+            self._check_point(x, y, z)
+            if not self.link.move(x, y, z, wait=True, timeout=60):
+                raise CommandError("робот не подтвердил сдвиг")
+        return best
+
+    def cmd_top_stop(self, a: dict) -> dict:
+        self._top_servo_stop.set()
+        return {}
+
     # ---------- авто-режим и параметры захвата
     def cmd_pick_params(self, a: dict) -> dict:
         for key in ("z_approach", "z_pick", "drop_x", "drop_y"):
@@ -896,6 +1472,8 @@ class RobotApp:
             self.pick_cfg.use_vacuum = bool(a["use_vacuum"])
         if "firmware_cycle" in a:
             self.pick_cfg.firmware_cycle = bool(a["firmware_cycle"])
+        if "align_before_pick" in a:
+            self.pick_cfg.align_before_pick = bool(a["align_before_pick"])
         if a.get("xy_limit") not in (None, ""):
             self.auto_cfg.xy_limit_mm = self._num(a, "xy_limit")
         if a.get("min_conf") not in (None, ""):
@@ -904,6 +1482,7 @@ class RobotApp:
         problem = self.pick_cfg.validate(*self._zrange())
         if problem:
             raise CommandError(problem)
+        self._save_params()
         return {"pick": dataclasses.asdict(self.pick_cfg),
                 "auto": {"xy_limit": self.auto_cfg.xy_limit_mm, "min_conf": self.auto_cfg.min_conf}}
 
@@ -944,7 +1523,7 @@ class RobotApp:
         except Exception as exc:
             self._log("wa", f"Привязка камеры не сохранилась: {exc}")
         if self.engine is not None:
-            self.engine.set_robot_map(self.cam_cal.matrix)
+            self.engine.set_robot_map(self.cam_cal.map_matrix())
         self.emit("vision", self._vision_json())
 
     def cmd_cam_cal_mark(self, a: dict) -> dict:
@@ -976,6 +1555,24 @@ class RobotApp:
             self.toast(f"Привязка по {n} точкам: масштаб {d['scale_x']:.2f}, поворот {d['angle_deg']:+.0f}°"
                        + (", зеркало" if d["mirrored"] else "") + f", невязка {d['residual_mm']:.1f} мм", "ok")
         return d
+
+    def cmd_cam_cal_add(self, a: dict) -> dict:
+        """Точка привязки по готовым числам: камера (vx,vy) мм → робот (rx,ry) мм. Для авто-калибровки."""
+        vx = self._num(a, "vx"); vy = self._num(a, "vy")
+        rx = self._num(a, "rx"); ry = self._num(a, "ry")
+        self.cam_cal.points.append(CamPoint(vx=vx, vy=vy, rx=rx, ry=ry, det_id=int(self._num(a, "det_id", 0))))
+        self.cam_cal.pending = None
+        self._cam_cal_changed()
+        d = self.cam_cal.describe()
+        self._log("ap", f"Привязка камеры: точка {d['n']}: камера ({vx:+.0f}, {vy:+.0f}) → робот ({rx:+.0f}, {ry:+.0f})")
+        return d
+
+    def cmd_pixel_to_mm(self, a: dict) -> dict:
+        """Пиксель кадра → мм камеры той же формулой, что и у детекций."""
+        if not self._cv_alive():
+            raise CommandError("Зрение не запущено")
+        x, y = self.engine.pixel_to_robot_mm(self._num(a, "px"), self._num(a, "py"))
+        return {"vx": x, "vy": y}
 
     def cmd_cam_cal_reset(self, a: dict) -> dict:
         self.cam_cal.points.clear()
