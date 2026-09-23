@@ -44,7 +44,8 @@
     <section class="screen on" id="s-control">
       <div class="blocker" id="blocker" hidden>
         <span id="blockerText">Плата не знает, где схват — координатные движения отклоняются. Синхронизируй позицию.</span>
-        <button class="btn primary" data-act="setpos()">SetPos сейчас</button>
+        <button class="btn primary" data-act="adopt()" id="adoptBanner" title="Плата читает углы плеч по энкодерам и объявляет эту точку текущей — ничего не двигается">Принять позу по энкодерам</button>
+        <button class="btn" data-act="setpos()" title="Объявить текущей точкой то, что введено в полях X/Y/Z">SetPos по полям</button>
         <button class="btn" data-act="levelSetpos()" title="Все три плеча выставлены горизонтально (уровень на плечо) — модель сама посчитает высоту">Плечи горизонтальны → SetPos</button>
       </div>
       <div class="grid g3" style="margin-top:12px">
@@ -103,22 +104,68 @@
             <button class="btn" id="vacBtn" data-act="vac()">Вакуум выкл</button>
             <label class="field">угол серво<input class="num" id="gripAngle" value="90" style="width:64px"></label>
             <button class="btn ghost sm" data-act="gripAngle()" style="align-self:end">задать</button>
+            <label class="toggle" style="align-self:end" title="Дешёвые модули реле включаются низким уровнем: реле щёлкает при включении платы и отпускает по команде — тогда поставь галку"><input type="checkbox" id="vacLowChk"><i></i>реле инверсное</label>
           </div>
         </div>
 
         <div class="card">
+          <h2>Датчики платформы <span class="state mute" id="sensBadge" style="margin-left:auto">—</span></h2>
+          <div class="sensors">
+            <div class="sensor"><span class="sensor-k">Просвет под платформой</span><span class="sensor-v num" id="tofBig">—</span><span class="state mute" id="tofState">дальномер —</span></div>
+            <div class="sensor"><span class="sensor-k">Наклон платформы</span><span class="sensor-v num" id="tiltBig">—</span><span class="state mute" id="imuState">наклон —</span></div>
+            <div class="sensor"><span class="sensor-k">Тряска</span><span class="sensor-v num" id="vibBig">—</span><span class="hint" id="vibHint">покой ≈ 0,006 g</span></div>
+          </div>
+          <div class="row">
+            <button class="btn sm ghost" data-act="imuZero()" id="imuZeroBtn" title="Принять текущий наклон платформы за ноль">Обнулить наклон</button>
+            <label class="field">сейчас под низом, мм<input class="num" id="tofNowIn" value="0" style="width:56px"></label>
+            <button class="btn sm ghost" data-act="tofZero()" id="tofZeroBtn" title="Плата запомнит поправку монтажа: измеренное минус этот зазор">Привязать просвет</button>
+            <button class="btn sm ghost" data-act="sensorsReinit()" title="Переподнять оба датчика на шине I2C">Переподнять датчики</button>
+          </div>
+          <div class="hint">Дальномер VL53L0X смотрит вниз с платформы и даёт просвет до полотна; по нему же работает защита снизу и сверху. Акселерометр MPU6050 даёт наклон от опоры и тряску: в покое около 0,006 g, на ходу 0,03 и выше. Пропал датчик с шины — плата поднимает его сама раз в три секунды, кнопка нужна, если он вернулся, а настройки слетели.</div>
+        </div>
+
+        <div class="card">
+          <h2>Защита <span class="state mute" id="guardState" style="margin-left:auto">—</span></h2>
+          <div class="row">
+            <label class="field">просвет, мм<input class="num" id="floorIn" value="100" style="width:56px"></label>
+            <label class="field">потолок, мм<input class="num" id="ceilIn" value="600" style="width:56px"></label>
+            <label class="field">порог вала, °<input class="num" id="guardIn" value="6" style="width:56px"></label>
+            <label class="field">отвод, °<input class="num" id="retractIn" value="3" style="width:52px"></label>
+            <label class="field">рассинхрон, имп<input class="num" id="desyncIn" value="20" style="width:60px"></label>
+            <label class="field">бампер GPIO<input class="num" id="bumpIn" value="-1" style="width:52px"></label>
+            <button class="btn sm" style="align-self:end" data-act="guardApply()">Задать</button>
+          </div>
+          <div class="row"><span class="hint" style="align-self:end">карта просадки по X/Y:</span><span class="state mute" id="sagState" style="align-self:end">—</span><button class="btn sm ghost" style="align-self:end" data-act="sagToggle()" id="sagBtn">Включить</button></div>
+          <div class="hint">Просвет и потолок — рабочая зона по дальномеру: ниже нижнего числа плата не примет ход вниз и затормозит на спуске, выше верхнего не пустит подъём. 0 отключает предел. Сторож упора сравнивает на ходу, где вал должен быть и где он по энкодеру: превышение порога два раза подряд = упор, стоп и отвод плеч вверх. «Рассинхрон» — сдвиг валов в покое, после него плата требует SetPos. Карта просадки компенсирует уход платформы вниз при ходе вбок.</div>
+        </div>
+
+        <div class="card">
+          <h2>Ход</h2>
+          <div class="row">
+            <label class="field">скорость, мм/с<input class="num" id="feedCtl" value="40" style="width:60px"></label>
+            <label class="field" title="время разгона и время торможения — одно значение">разгон, мс<input class="num" id="rampCtl" value="500" style="width:60px"></label>
+            <button class="btn sm" style="align-self:end" data-act="speedCtlApply()">Задать</button>
+            <button class="btn ghost sm" style="align-self:end" data-act="speedCtl(14,1800)">мягко</button>
+            <button class="btn ghost sm" style="align-self:end" data-act="speedCtl(40,800)">средне</button>
+            <button class="btn ghost sm" style="align-self:end" data-act="speedCtl(90,300)">быстро</button>
+          </div>
+          <div class="hint">Разгон и торможение у драйвера MKS — одно значение: больше миллисекунд, мягче старт и остановка. Качается платформа после стопа — добавь разгона или сбавь скорость.</div>
+        </div>
+
+        <div class="card">
           <h2>Контроль по энкодерам <label class="toggle" style="margin-left:auto"><input type="checkbox" id="verifyChk" checked><i></i>после движения</label><label class="toggle"><input type="checkbox" id="fixChk" checked><i></i>авто-подгон</label></h2>
-          <div class="dev"><div class="big" id="devBig">—</div><div><span class="state mute" id="devState">нет данных</span><div class="hint" id="devHint">после движения плата ждёт, пока валы замрут, и докручивает промах больше допуска; в покое энкодеры читаются живьём</div></div></div>
+          <div class="dev"><div class="big" id="devBig">—</div><div><span class="state mute" id="devState">нет данных</span><div class="hint" id="devHint">после движения плата ждёт, пока валы замрут; с авто-подгоном докручивает промах сама, без него — по кнопке</div></div></div>
           <dl class="kv"><dt>Задание</dt><dd class="num" id="vT">—</dd><dt>Факт</dt><dd class="num" id="vA">—</dd><dt>Углы плеч</dt><dd class="num" id="vAng">—</dd></dl>
           <div class="bars" id="bars">
             <div class="bar"><span>мотор 1</span><div class="track"><i></i><b></b></div><span class="val num">—</span></div>
             <div class="bar"><span>мотор 2</span><div class="track"><i></i><b></b></div><span class="val num">—</span></div>
             <div class="bar"><span>мотор 3</span><div class="track"><i></i><b></b></div><span class="val num">—</span></div>
           </div>
-          <div class="row"><span class="hint" style="align-self:end">сторож упора (прошивка 3.5):</span><label class="field">порог, ° вала<input class="num" id="guardIn" value="6" style="width:60px"></label><label class="field">отвод, °<input class="num" id="retractIn" value="3" style="width:56px"></label><label class="field">рассинхрон, имп<input class="num" id="desyncIn" value="20" style="width:64px"></label><label class="field">бампер GPIO<input class="num" id="bumpIn" value="-1" style="width:56px"></label><button class="btn sm" style="align-self:end" data-act="guardApply()">Задать</button><span class="state mute" id="guardState" style="align-self:end">—</span></div>
-          <div class="hint">Во время хода плата каждые 45 мс сравнивает, где вал должен быть, и где он по энкодеру. Ошибка больше порога два раза подряд = упор: стоп всем, плечи вверх на «отвод», синхронизация сброшена. Порог 0 выключает сторожа. «Рассинхрон» — сдвиг валов в покое (рукой, перезагрузка драйверов), после которого плата сама требует SetPos. Бампер — концевик на платформе к GPIO (замыкание на землю).</div>
-          <div class="row"><button class="btn sm" data-act="verify()">Проверить сейчас</button><button class="btn sm ghost" data-act="adopt()" id="adoptBtn" title="SetPos в точке, где плечи стоят по энкодерам — без движения">Принять факт как позицию</button><span class="hint">шкала ±10 импульсов, допуск <span id="tolHint">4</span></span></div>
-          <h2 style="margin-top:6px">Очередь на плате</h2>
+          <div class="row"><button class="btn sm" data-act="verify()">Проверить сейчас</button><button class="btn sm" data-act="fixNow()" id="fixBtn" title="Довернуть моторы на промах, который показали энкодеры">Подогнать по энкодерам</button><button class="btn sm ghost" data-act="adopt()" id="adoptBtn" title="SetPos в точке, где плечи стоят по энкодерам — без движения">Принять факт как позицию</button><span class="hint">шкала ±10 импульсов, допуск <span id="tolHint">4</span></span></div>
+        </div>
+
+        <div class="card">
+          <h2>Очередь на плате</h2>
           <dl class="kv"><dt>В очереди</dt><dd class="num" id="qCount">0</dd><dt>Цикл захвата</dt><dd id="qPick">—</dd><dt>Отправлено / циклов</dt><dd class="num" id="qStats">0 / 0</dd></dl>
           <div class="row"><button class="btn ghost sm" data-act="clearQueue()">Очистить очередь</button><button class="btn ghost sm" data-act="status()">Статус</button></div>
         </div>

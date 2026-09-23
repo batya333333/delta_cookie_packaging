@@ -134,9 +134,26 @@ class RobotState:
     retract_deg: float = 3.0       # отвод плеч вверх после упора, ° плеча
     desync_pulses: float = 20.0    # сдвиг валов в покое, при котором плата сбрасывает синхронизацию
     bump_pin: int = -1             # GPIO концевика-бампера, −1 = нет
+    floor_mm: float = 100.0        # минимальный просвет под платформой по дальномеру, мм; 0 = защита выключена
+    ceil_mm: float = 600.0         # максимальный просвет: выше платформа не поднимается; 0 = без потолка
+    vac_active_low: bool = False   # реле присоски включается низким уровнем
+    sag_on: bool = False           # карта просадки по X/Y включена в кинематике платы
+    sag_span: float = 150.0        # полусторона квадрата карты, мм
+    sag_grid: tuple = ()           # 49 поправок, мм (сетка 7×7)
+    tof_mm: int = -1               # зазор под платформой по дальномеру, мм; −1 = нет цели/нет датчика
+    tof_raw_mm: int = -1           # сырой замер датчика до поправки монтажа, мм
+    tof_off_mm: float = 0.0        # поправка монтажа: сколько вычитается из замера
+    tof_ok: bool = False           # дальномер отвечает
+    tilt_deg: float = -1.0         # наклон платформы от опоры, °; −1 = нет акселерометра
+    imu_ok: bool = False           # акселерометр отвечает
+    imu_roll: float = 0.0          # крен от опоры, °
+    imu_pitch: float = 0.0         # тангаж от опоры, °
+    imu_vib: float = 0.0           # тряска: отклонение модуля ускорения от 1 g
+    last_floor: str = ""           # последнее срабатывание защиты по просвету (низ или потолок)
     stalls: int = 0                # сколько упоров поймала плата с включения
     shaft_max_deg: float = 0.0     # максимум ошибки вала за последнее движение (телеметрия сторожа)
     last_stall: str = ""           # описание последнего упора
+    restored: str = ""             # как плата восстановила позу при загрузке (3.6)
     fix_passes: int = 0            # сколько проходов подгона было в последнем done
     enc_live: bool = False         # последние энкодеры — из опроса в покое, не после движения
     motors_held: bool = True       # False после «отпустить моторы»: плечи можно двигать рукой
@@ -402,6 +419,8 @@ class DeltaLink:
             st.vacuum = bool(msg["vac"])
         if "fw" in msg:
             st.firmware = str(msg["fw"])
+        if status == "ready":
+            st.restored = str(msg.get("restored", ""))
 
         if status == "current_ok":
             st.current_ma = int(msg.get("ma", st.current_ma))
@@ -484,12 +503,49 @@ class DeltaLink:
             st.motors_held = bool(msg["held"])
         if "autofix" in msg and status in ("info", "config_ok"):
             st.autofix = bool(msg["autofix"])
+        if status == "sag":
+            st.sag_on = bool(msg.get("on", st.sag_on))
+            try: st.sag_span = float(msg.get("span", st.sag_span))
+            except (TypeError, ValueError): pass
+            if isinstance(msg.get("grid"), list):
+                try: st.sag_grid = tuple(float(v) for v in msg["grid"])
+                except (TypeError, ValueError): pass
+        if status in ("info", "config_ok"):
+            if "vac_low" in msg: st.vac_active_low = bool(msg["vac_low"])
+        if status == "info":
+            if "sag_on" in msg: st.sag_on = bool(msg["sag_on"])
+            try: st.sag_span = float(msg.get("sag_span", st.sag_span))
+            except (TypeError, ValueError): pass
         if status in ("info", "config_ok"):
             for key, attr, cast in (("guard", "guard_deg", float), ("retract", "retract_deg", float),
-                                    ("desync", "desync_pulses", float), ("bump", "bump_pin", int), ("stalls", "stalls", int)):
+                                    ("desync", "desync_pulses", float), ("bump", "bump_pin", int), ("stalls", "stalls", int),
+                                    ("floor", "floor_mm", float), ("ceil", "ceil_mm", float),
+                                    ("tof_off", "tof_off_mm", float)):
                 if key in msg:
                     try: setattr(st, attr, cast(msg[key]))
                     except (TypeError, ValueError): pass
+        if "tof" in msg:
+            try: st.tof_mm = int(msg["tof"])
+            except (TypeError, ValueError): pass
+        if "tilt" in msg:
+            try: st.tilt_deg = float(msg["tilt"])
+            except (TypeError, ValueError): pass
+        if status in ("info", "imu"):
+            if "tof_ok" in msg: st.tof_ok = bool(msg["tof_ok"])
+            if "imu_ok" in msg: st.imu_ok = bool(msg["imu_ok"])
+        if status == "imu":
+            st.imu_ok = bool(msg.get("ok", st.imu_ok))
+            for key, attr in (("roll", "imu_roll"), ("pitch", "imu_pitch"), ("vib", "imu_vib")):
+                try: setattr(st, attr, float(msg[key]))
+                except (KeyError, TypeError, ValueError): pass
+            if st.imu_ok:
+                st.tilt_deg = max(abs(st.imu_roll), abs(st.imu_pitch))
+        if status == "tof":
+            # ответ дальномера несёт дистанцию в "mm" (в status/info она приходит как "tof")
+            st.tof_ok = bool(msg.get("ok", st.tof_ok))
+            for key, attr, cast in (("mm", "tof_mm", int), ("raw", "tof_raw_mm", int), ("off", "tof_off_mm", float)):
+                try: setattr(st, attr, cast(msg[key]))
+                except (KeyError, TypeError, ValueError): pass
         if "shaft_max_deg" in msg:
             try: st.shaft_max_deg = float(msg["shaft_max_deg"])
             except (TypeError, ValueError): pass
@@ -506,6 +562,12 @@ class DeltaLink:
                     kin = getattr(self, "_kin", None) or DeltaKinematics()
                     self._kin = kin
                     xyz = kin.forward(st.actual_angles, guess=(st.x, st.y, st.z))
+                    if xyz is not None:
+                        # Плата вычитает поправку карты просадки внутри обратной задачи,
+                        # поэтому прямая задача здесь возвращает Z ниже номинального ровно
+                        # на эту поправку. Возвращаем её обратно, иначе «факт» расходится
+                        # с координатами платы на всю карту.
+                        xyz = (xyz[0], xyz[1], xyz[2] + self._sag_at(xyz[0], xyz[1]))
                     st.actual_xyz = xyz
                     if xyz is not None:
                         st.pos_error_mm = round(((xyz[0] - st.x) ** 2 + (xyz[1] - st.y) ** 2
@@ -543,6 +605,40 @@ class DeltaLink:
             self.last_error = "STALL" if event == "stall" else "DESYNC"
             self.ready.set()
             self._fail_pending(self.last_error)
+        elif event == "floor":
+            # защита по дальномеру: просвет под платформой меньше порога
+            try: mm = int(msg.get("mm", -1))
+            except (TypeError, ValueError): mm = -1
+            try: lim = float(msg.get("limit", st.floor_mm))
+            except (TypeError, ValueError): lim = st.floor_mm
+            why = str(msg.get("why", ""))
+            st.tof_mm = mm
+            st.last_floor = (f"под платформой {mm} мм при пороге {lim:.0f} мм"
+                             + (" — ход вниз отклонён" if why == "block" else " — остановка на ходу"))
+        elif event == "ceil":
+            try: mm = int(msg.get("mm", -1))
+            except (TypeError, ValueError): mm = -1
+            try: lim = float(msg.get("limit", st.ceil_mm))
+            except (TypeError, ValueError): lim = st.ceil_mm
+            st.tof_mm = mm
+            st.last_floor = (f"просвет {mm} мм при потолке {lim:.0f} мм"
+                             + (" — подъём отклонён" if msg.get("why") == "block" else " — остановка на подъёме"))
+        elif event == "tof_desync":
+            # плата сбросила синхронизацию сама: просвет разошёлся с позой
+            st.moving = False
+            st.synced = False
+            st.queue = 0
+            st.last_stall = (f"просвет {msg.get('mm', '?')} мм вместо ожидаемых {msg.get('expect', '?')} — "
+                             "платформа уехала мимо ведома платы")
+            self.last_error = "TOF_DESYNC"
+            self.ready.set()
+            self._fail_pending("TOF_DESYNC")
+        elif event in ("tof_lost", "tof_back"):
+            st.tof_ok = (event == "tof_back")
+            if not st.tof_ok: st.tof_mm = -1
+        elif event in ("imu_lost", "imu_back"):
+            st.imu_ok = (event == "imu_back")
+            if not st.imu_ok: st.tilt_deg = -1.0
         elif event == "stall_done":
             st.moving = False
             st.synced = False
@@ -550,6 +646,8 @@ class DeltaLink:
 
         if error:
             self.last_error = str(error)
+            if error == "NEED_SETPOS":
+                st.synced = False          # плата отказывает в координатах — синхронизации нет
             self.ready.set()
             if error == "MOVE_TIMEOUT":
                 st.moving = False
@@ -653,6 +751,25 @@ class DeltaLink:
         if cmd_id is None:
             return None
         return self._results.get(int(cmd_id))
+
+    def _sag_at(self, x: float, y: float) -> float:
+        """Та же билинейная карта просадки, что в прошивке (сетка 7×7 на квадрате ±span)."""
+        st = self.state
+        grid = st.sag_grid
+        if not st.sag_on or not grid or st.sag_span <= 0:
+            return 0.0
+        n = int(round(len(grid) ** 0.5))
+        if n * n != len(grid) or n < 2:
+            return 0.0
+        step = 2.0 * st.sag_span / (n - 1)
+        fx = min(max((x + st.sag_span) / step, 0.0), n - 1.0)
+        fy = min(max((y + st.sag_span) / step, 0.0), n - 1.0)
+        i0, j0 = int(fx), int(fy)
+        i1, j1 = min(i0 + 1, n - 1), min(j0 + 1, n - 1)
+        tx, ty = fx - i0, fy - j0
+        a, b = grid[j0 * n + i0], grid[j0 * n + i1]
+        c, d = grid[j1 * n + i0], grid[j1 * n + i1]
+        return (a * (1 - tx) + b * tx) * (1 - ty) + (c * (1 - tx) + d * tx) * ty
 
     def _remember(self, cmd_id: int, error: Optional[str]) -> None:
         self._results[int(cmd_id)] = str(error) if error else ""
@@ -857,15 +974,75 @@ class DeltaLink:
         return self.send(payload, with_id=False)
 
     def set_guard(self, guard_deg: Optional[float] = None, retract_deg: Optional[float] = None,
-                  desync_pulses: Optional[float] = None, bump_pin: Optional[int] = None, save: bool = False) -> Optional[int]:
-        """Сторож упора (прошивка 3.5): порог ошибки вала (0 = выкл), отвод, порог рассинхрона, пин бампера."""
+                  desync_pulses: Optional[float] = None, bump_pin: Optional[int] = None,
+                  floor_mm: Optional[float] = None, ceil_mm: Optional[float] = None,
+                  tof_off_mm: Optional[float] = None,
+                  save: bool = False) -> Optional[int]:
+        """Сторож упора (3.5) и просвет под платформой по дальномеру (3.6): 0 = соответствующая защита выключена."""
         payload: dict = {"type": "config"}
         if guard_deg is not None: payload["guard"] = float(guard_deg)
         if retract_deg is not None: payload["retract"] = float(retract_deg)
         if desync_pulses is not None: payload["desync"] = float(desync_pulses)
         if bump_pin is not None: payload["bump"] = int(bump_pin)
+        if floor_mm is not None: payload["floor"] = float(floor_mm)
+        if ceil_mm is not None: payload["ceil"] = float(ceil_mm)
+        if tof_off_mm is not None: payload["tof_off"] = float(tof_off_mm)
         if save: payload["save"] = True
         return self.send(payload, with_id=False)
+
+    def set_sag(self, grid=None, span: Optional[float] = None,
+                on: Optional[bool] = None, save: bool = False) -> Optional[int]:
+        """Карта просадки по X/Y в кинематике платы: сетка 7×7 поправок, мм."""
+        payload: dict = {"type": "sag"}
+        if grid is not None: payload["grid"] = [round(float(v), 1) for v in grid]
+        if span is not None: payload["span"] = float(span)
+        if on is not None: payload["on"] = bool(on)
+        if save: payload["save"] = True
+        return self.send(payload, with_id=False)
+
+    def home_ref(self, set_point: bool = True, mode: int = 2, speed: int = 1, direction: int = 0):
+        """Опорная точка драйверов (0x9A): запомнить текущие валы и включить автовозврат при включении."""
+        return self.send({"type": "home_ref", "set": bool(set_point), "mode": int(mode),
+                          "speed": int(speed), "dir": int(direction)}, with_id=False)
+
+    def set_mplyer(self, on: bool = True):
+        """Внутреннее дробление шага MPlyer (0x89): тише и плавнее на малых скоростях."""
+        return self.send({"type": "mplyer", "on": bool(on)}, with_id=False)
+
+    def set_tof_check(self, tol_mm: float, save: bool = False):
+        """Допуск сверки позы с дальномером, мм; 0 — сверка выключена (нужна на время калибровки)."""
+        payload = {"type": "config", "tof_check": float(tol_mm)}
+        if save: payload["save"] = True
+        return self.send(payload, with_id=False)
+
+    def set_vacuum_polarity(self, active_low: bool, save: bool = True) -> Optional[int]:
+        """Полярность реле присоски: True — включается низким уровнем."""
+        payload = {"type": "config", "vac_low": bool(active_low)}
+        if save: payload["save"] = True
+        return self.send(payload, with_id=False)
+
+    def request_sag(self) -> Optional[int]:
+        return self.send({"type": "sag"}, with_id=False)
+
+    def fix_now(self) -> Optional[int]:
+        """Разовый подгон промаха по энкодерам (когда автоподгон выключен)."""
+        return self.send({"type": "fix"}, with_id=True)
+
+    def request_imu(self) -> Optional[int]:
+        """Опрос акселерометра: наклон, тряска, температура."""
+        return self.send({"type": "imu"}, with_id=False)
+
+    def imu_zero(self) -> Optional[int]:
+        """Принять текущий наклон платформы за ноль (плата сама определит перевёрнутый монтаж)."""
+        return self.send({"type": "imu_zero"}, with_id=False)
+
+    def tof_zero(self, clearance_mm: float = 0.0) -> Optional[int]:
+        """Привязка дальномера: сейчас под платформой ровно clearance_mm — плата запомнит поправку монтажа."""
+        return self.send({"type": "tof_zero", "mm": float(clearance_mm)}, with_id=False)
+
+    def request_tof(self) -> Optional[int]:
+        """Опрос дальномера под платформой."""
+        return self.send({"type": "tof"}, with_id=False)
 
     def enable_motors(self, on: bool) -> Optional[int]:
         """0xF3: включить (держат) / отпустить (можно двигать руками) все моторы."""

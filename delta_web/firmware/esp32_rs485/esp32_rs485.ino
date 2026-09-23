@@ -62,8 +62,10 @@
 #include <esp_task_wdt.h>
 #include <math.h>
 #include <string.h>
+#include <Wire.h>
+#include <Adafruit_VL53L0X.h>
 
-#define FW_VERSION "3.5-esp32"
+#define FW_VERSION "3.6-esp32"
 
 // =======================================================
 // ПИНЫ ESP32 И ШИНА RS485
@@ -74,9 +76,49 @@
 #define GRIPPER_PIN 13    // серво захвата
 #define VACUUM_PIN 4      // реле/MOSFET присоски. Не используешь — не подключай
 #define VACUUM_ACTIVE_HIGH 1
+#define TOF_SDA_PIN 21    // дальномер VL53L0X (GY-530), шина I2C
+#define TOF_SCL_PIN 22
+#define TOF_I2C_HZ 100000 // 100 кГц: кабель до платформы ~1 м
+#define TOF_PERIOD_MS 120 // период замера: чем длиннее накопление, тем меньше шум
+#define TOF_BUDGET_US 120000  // время одного замера; 50 мс давали ±8 мм на 400 мм
+#define TOF_WIN 5         // окно медианы: гасит одиночные выбросы датчика
+#define TOF_POLL_MS 10    // как часто заглядывать за готовым результатом
+#define TOF_RETRY_MS 3000 // как часто пробовать поднять потерянный датчик
+#define IMU_ADDR 0x68     // MPU6050 (GY-521) на той же шине; AD0 на землю/в воздухе
+#define IMU_POLL_MS 20    // 50 чтений в секунду: хватает и для наклона, и для тряски
+#define IMU_RETRY_MS 3000
 
 HardwareSerial RS485(1);
 const uint32_t RS485_BAUD = 250000;
+
+// Дальномер под платформой (3.6). Нет датчика — tofPresent=false, остальное как раньше.
+Adafruit_VL53L0X tof;
+bool     tofPresent = false;   // найден при старте и отвечает
+int16_t  tofMm = -1;           // последняя дистанция, мм; −1 = нет данных / вне диапазона
+uint8_t  tofStatus = 255;      // статус последнего замера: 0 ок, 1 сигма, 2 сигнал, 4 вне диапазона
+uint32_t tofLastMs = 0;        // millis() последнего валидного замера
+uint32_t tofPollMs = 0;
+uint32_t tofReads = 0;         // всего замеров с включения
+uint8_t  tofErrors = 0;        // ошибки шины подряд; много → считаем датчик отвалившимся
+int16_t  tofRawMm = -1;        // сырое значение последнего замера, как его отдал датчик
+int16_t  tofWin[TOF_WIN];      // последние замеры для медианы
+uint8_t  tofWinN = 0, tofWinI = 0;
+int16_t  tofSpread = 0;        // размах окна, мм — видно, насколько датчик шумит
+float    tofScale = 1.0;       // масштаб датчика: у VL53L0X своя погрешность до ±10% на дальних дистанциях (NVS "tof_k")
+float    tofOffMm = 0.0;       // поправка монтажа: сколько вычесть из замера, чтобы вышел зазор под платформой (NVS "tof_off")
+uint32_t tofRetryMs = 0;       // когда пробовать поднять потерянный датчик снова
+
+// Акселерометр/гироскоп на платформе (3.6): наклон и тряска.
+bool     imuPresent = false;
+float    imuAcc[3] = {0, 0, 0};    // g по осям датчика
+float    imuGyro[3] = {0, 0, 0};   // °/с
+float    imuRoll = 0, imuPitch = 0;   // °, из вектора тяжести
+float    imuRoll0 = 0, imuPitch0 = 0; // опорный наклон (команда imu_zero, лежит в NVS)
+float    imuVib = 0;               // отклонение модуля ускорения от 1 g, сглаженное, g
+bool     imuFlip = false;          // датчик привинчен вверх ногами (NVS "imu_f")
+float    imuTempC = 0;
+uint32_t imuReads = 0, imuPollMs = 0, imuRetryMs = 0;
+uint8_t  imuErrors = 0;
 
 // Серво через LEDC — чтобы не тянуть ESP32Servo как зависимость
 const int GRIP_LEDC_CHANNEL = 0;
@@ -251,6 +293,25 @@ uint8_t  guardNeed = 2;                      // опросов подряд с �
 float    retractDeg = 3.0;                   // отвод плеч вверх после упора, ° плеча (NVS "retract")
 float    desyncPulses = 20.0;                // сдвиг в покое, импульсов (≈0.8° плеча) (NVS "desync")
 int8_t   bumpPin = -1;                       // GPIO концевика (NVS "bump"), −1 = нет
+float    floorMm = 100.0;                    // минимальный просвет под платформой по дальномеру, мм (NVS "floor"); 0 = выключено
+float    ceilMm = 600.0;                     // максимальный просвет: выше платформу не пускаем (NVS "ceil"); 0 = выключено
+uint8_t  floorHits = 0;                      // подряд идущие замеры ниже порога
+uint8_t  ceilHits = 0;                       // подряд идущие замеры выше потолка
+bool     floorDescent = false;               // текущий ход идёт вниз (Z больше = ниже)
+bool     floorAscent = false;                // текущий ход идёт вверх
+
+/*
+ * КАРТА ПРОСАДКИ (3.6). При ходе по X/Y платформа уходит ниже задания: на +-150 мм
+ * это 10...35 мм. Причина — расхождение модели с железом, и пока оно не устранено,
+ * компенсируем замерами: сетка 5x5 поправок на квадрате +-sagSpan, между узлами —
+ * билинейно. Поправка вычитается из Z внутри расчёта углов, поэтому во всех
+ * остальных слоях координаты остаются номинальными.
+ */
+#define SAG_N 7
+bool     sagOn = false;                      // карта включена (NVS "sag_on")
+float    sagSpan = 420.0;                    // полусторона квадрата сетки, мм (NVS "sag_span")
+float    sagGrid[SAG_N * SAG_N] = {0};       // поправки, мм (NVS "sag7")
+int16_t  floorAtStart = -1;                  // просвет в начале хода, мм
 bool     bumpActiveLow = true;               // замкнут на землю = сработал
 long     drvShaftErr[4] = {0, 0, 0, 0};      // 0x39, ед. 360/51200 °
 long     drvEncCarry[4] = {0, 0, 0, 0};      // 0x30 обороты
@@ -342,6 +403,40 @@ long zeroOffsetPulses[3] = {0, 0, 0};
 bool positionSynced = false;
 bool isMoving = false;
 bool vacuumOn = false;
+bool vacActiveLow = false;                   // реле включается низким уровнем (NVS "vac_low")
+
+/*
+ * ПОЗА ЧЕРЕЗ ПЕРЕЗАГРУЗКУ (3.6). Счётчики драйверов живут в самих драйверах и
+ * переживают сброс ESP32, поэтому позу можно восстановить: храним в памяти
+ * координаты, смещение нуля и просвет по дальномеру на момент сохранения.
+ * При старте сверяем счётчики с ожидаемыми и просвет с запомненным: совпало —
+ * синхронизация возвращается сама, разошлось (кто-то двигал робота, упала
+ * платформа, передёрнули питание драйверов) — остаёмся без синхронизации.
+ */
+bool     poseSaved = false;                  // в памяти есть сохранённая поза
+float    savedX = 0, savedY = 0, savedZ = 0;
+long     savedZeroOff[3] = {0, 0, 0};
+int16_t  savedTof = -1;
+uint32_t poseSaveMs = 0;
+bool     restoredPose = false;               // поза восстановлена при загрузке
+const char* restoreWhy = "no_saved";         // почему не восстановилась
+#define POSE_SAVE_PERIOD_MS 4000             // чаще в NVS не пишем
+#define POSE_PULSE_TOL 40                    // допуск по счётчику драйвера, имп (≈1.4° плеча)
+#define POSE_TOF_TOL 15                      // допуск по просвету, мм
+#define POSE_RAW_TOL 160                     // допуск по магнитному энкодеру, тиков (≈1° плеча)
+uint16_t savedEncRaw[3] = {0, 0, 0};         // положение в обороте на момент сохранения
+
+/*
+ * СВЕРКА ПОЗЫ С ДАЛЬНОМЕРОМ. Счётчики драйверов обнуляются вместе с их питанием,
+ * поэтому падение платформы при перезапуске драйверов энкодерами не ловится:
+ * они честно показывают ноль. Независимый свидетель один — дальномер.
+ * Запоминаем уровень пола при синхронизации (floorRef = z + просвет − поправка карты)
+ * и на стоянке сверяем ожидаемый просвет с фактическим.
+ */
+float    floorRef = 0.0;                     // уровень пола в координатах платы; 0 = не измерен
+uint8_t  tofMismatch = 0;                    // подряд идущих расхождений
+float    tofCheckTol = 35.0;                 // допуск расхождения позы с дальномером, мм (NVS "tofchk"); 0 = сверка выключена
+#define TOF_CHECK_NEED 6                     // столько замеров подряд, чтобы поверить
 bool driverFeedbackSeen = false;     // хоть раз пришёл ответ от драйвера?
 
 uint8_t  pendingMotors = 0;          // биты 0..2 — какие моторы ещё едут
@@ -389,6 +484,9 @@ void sendMksRelMove(uint8_t addr, long deltaPulses, uint16_t speedRpm, uint8_t a
 void sendMksZero(uint8_t addr);
 void sendMksEStop(uint8_t addr);
 void sendMksSimple(uint8_t addr, uint8_t cmd);
+void sendMksZeroMode(uint8_t addr, uint8_t mode, uint8_t enable, uint8_t speed, uint8_t dir);
+void sendMksMplyer(uint8_t addr, bool on);
+void sendMksProtect(uint8_t addr, bool on);
 void sendMksEnable(uint8_t addr, bool on);
 void pollRs485();
 void serviceMotion();
@@ -401,8 +499,22 @@ void readSerialCommands();
 void processSimpleCommand(char cmd);
 void processJsonCommand(const char* json);
 void printStatus();
+void tofInit();
+bool tofProbe();
+void imuInit();
+void imuAngles();
+void serviceImu();
+void printImu();
+void serviceTof();
+void printTof();
+void printTofDiag();
+void savePose(bool force);
+void loadPose();
+void serviceTofCheck();
+void i2cScan(int sda, int scl, uint32_t hz);
 void printInfo();
 bool calculateAngles(float x, float y, float userZ, float angles[3], bool printErrors);
+float sagAt(float x, float y);
 long angleToSteps(uint8_t motorIndex, float rawAngleDeg);
 long targetPulses(uint8_t motorIndex, float rawAngleDeg);
 bool startCartesianMove(float x, float y, float z, int16_t id);
@@ -451,6 +563,18 @@ void loadConfig() {
     retractDeg    = prefs.getFloat("retract", 3.0);
     desyncPulses  = prefs.getFloat("desync", 20.0);
     bumpPin       = (int8_t)prefs.getChar("bump", -1);
+    floorMm       = prefs.getFloat("floor", 100.0);
+    ceilMm        = prefs.getFloat("ceil", 600.0);
+    tofOffMm      = prefs.getFloat("tof_off", 0.0);
+    tofScale      = prefs.getFloat("tof_k", 1.0);
+    imuFlip       = prefs.getBool("imu_f", false);
+    vacActiveLow  = prefs.getBool("vac_low", false);
+    tofCheckTol   = prefs.getFloat("tofchk", 35.0);
+    sagOn         = prefs.getBool("sag_on", false);
+    sagSpan       = prefs.getFloat("sag_span", 420.0);
+    prefs.getBytes("sag7", sagGrid, sizeof(sagGrid));
+    imuRoll0      = prefs.getFloat("imu_r", 0.0f);
+    imuPitch0     = prefs.getFloat("imu_p", 0.0f);
     configFromNvs = true;
   }
   prefs.end();
@@ -479,6 +603,15 @@ void saveConfig() {
   prefs.putFloat("retract", retractDeg);
   prefs.putFloat("desync", desyncPulses);
   prefs.putChar("bump", bumpPin);
+  prefs.putFloat("floor", floorMm);
+  prefs.putFloat("ceil", ceilMm);
+  prefs.putFloat("tof_off", tofOffMm);
+  prefs.putFloat("tof_k", tofScale);
+  prefs.putBool("vac_low", vacActiveLow);
+  prefs.putFloat("tofchk", tofCheckTol);
+  prefs.putBool("sag_on", sagOn);
+  prefs.putFloat("sag_span", sagSpan);
+  prefs.putBytes("sag7", sagGrid, sizeof(sagGrid));
   prefs.end();
   configFromNvs = true;
 }
@@ -526,7 +659,7 @@ void printLimits(const __FlashStringHelper* statusName) {
   Serial.print(F(",\"dir\":[")); Serial.print(MOTOR_DIR_SIGN[0]); Serial.print(F(","));
   Serial.print(MOTOR_DIR_SIGN[1]); Serial.print(F(",")); Serial.print(MOTOR_DIR_SIGN[2]); Serial.print(F("]"));
   Serial.print(F(",\"ma\":")); Serial.print(driverCurrentMa);
-  Serial.print(F(",\"hold\":")); Serial.print(driverHoldLevel * 10);
+  Serial.print(F(",\"hold\":")); Serial.print((driverHoldLevel + 1) * 10);
   Serial.print(F(",\"drvmode\":")); Serial.print(driverMode);
   Serial.print(F(",\"speed\":")); Serial.print(currentMaxSpeedRpm);
   Serial.print(F(",\"feed\":")); Serial.print(feedMmS, 1);
@@ -565,15 +698,89 @@ void setup() {
   setGripper(GRIP_OPEN_ANGLE);
 
   pinMode(VACUUM_PIN, OUTPUT);
+  digitalWrite(VACUUM_PIN, vacActiveLow ? HIGH : LOW);   // сначала уровень «выключено», потом уже логика
   setVacuum(false);
 
-  // Сброс счётчиков энкодеров при запуске (команда 0x92) — как в исходнике.
-  // Смещение нуля тоже нулевое: пока не было setpos, системы отсчёта совпадают.
+  tofInit();
+  imuInit();
+
+  // Поза через перезагрузку: пробуем вернуть синхронизацию по счётчикам драйверов.
   for (int i = 0; i < 3; i++) { currentMotorPulses[i] = 0; zeroOffsetPulses[i] = 0; }
   delay(100);
-  sendMksZero(1); delay(10);
-  sendMksZero(2); delay(10);
-  sendMksZero(3); delay(10);
+  loadPose();
+  restoredPose = false;
+  restoreWhy = "no_saved";
+  if (poseSaved) {
+    for (uint8_t a = 1; a <= 3; a++) { drvSeen[a] = 0; sendMksSimple(a, 0x33); delay(25); pollRs485(); }
+    for (uint8_t a = 1; a <= 3; a++) { sendMksSimple(a, 0x30); delay(25); pollRs485(); }
+    uint32_t t0 = millis();
+    while (millis() - t0 < 500 && !((drvSeen[1] & 72) == 72 && (drvSeen[2] & 72) == 72 && (drvSeen[3] & 72) == 72)) pollRs485();
+    bool allSeen = (drvSeen[1] & 8) && (drvSeen[2] & 8) && (drvSeen[3] & 8);
+    bool rawSeen = (drvSeen[1] & 64) && (drvSeen[2] & 64) && (drvSeen[3] & 64);
+
+    float ang[3];
+    memcpy(zeroOffsetPulses, savedZeroOff, sizeof(zeroOffsetPulses));
+    bool reachable = calculateAngles(savedX, savedY, savedZ, ang, false);
+    bool pulsesOk = allSeen && reachable;
+    if (pulsesOk) {
+      for (int i = 0; i < 3; i++) {
+        long expect = targetPulses(i, ang[i]);
+        if (labs(drvPulses[i + 1] - expect) > POSE_PULSE_TOL) { pulsesOk = false; restoreWhy = "pulses"; }
+      }
+    } else if (!allSeen) restoreWhy = "no_drv";
+    else restoreWhy = "unreachable";
+
+    /*
+     * Второй путь: магнитный энкодер отдаёт положение внутри оборота и переживает
+     * перезагрузку драйвера — теряется только счётчик оборотов. Если внутриоборотное
+     * положение совпало с сохранённым, плечи не двигались, и позу можно вернуть,
+     * даже когда счётчик импульсов обнулился вместе с питанием драйверов.
+     */
+    bool rawOk = false;
+    if (!pulsesOk && rawSeen && reachable) {
+      rawOk = true;
+      for (int i = 0; i < 3; i++) {
+        int d = (int)drvEncRaw[i + 1] - (int)savedEncRaw[i];
+        if (d > 8192) d -= 16384;
+        if (d < -8192) d += 16384;
+        if (abs(d) > POSE_RAW_TOL) rawOk = false;
+      }
+      if (rawOk) { pulsesOk = true; restoreWhy = "enc_abs"; }
+      else if (restoreWhy == "pulses") restoreWhy = "moved";
+    }
+
+    // Дальномер — независимая проверка: платформа могла упасть при снятии питания драйверов
+    bool tofOk = true;
+    if (pulsesOk && savedTof > 0) {
+      uint32_t tw = millis();
+      while (millis() - tw < 900 && tofMm <= 0) { serviceTof(); delay(10); }
+      if (tofMm > 0 && abs((int)tofMm - (int)savedTof) > POSE_TOF_TOL) { tofOk = false; restoreWhy = "tof"; }
+    }
+
+    if (rawOk && savedTof <= 0) { pulsesOk = false; restoreWhy = "enc_abs_unverified"; }
+    if (pulsesOk && tofOk) {
+      for (int i = 0; i < 3; i++) currentMotorPulses[i] = targetPulses(i, ang[i]);
+      curPos.x = savedX; curPos.y = savedY; curPos.z = savedZ;
+      tarPos = curPos;
+      positionSynced = true;
+      restoredPose = true;
+      floorRef = (tofPresent && tofMm > 0) ? (float)tofMm + (savedZ - sagAt(savedX, savedY)) : 0.0;
+      if (rawOk) {
+        // счётчики драйверов обнулились вместе с их питанием — выставляем их заново
+        for (uint8_t a = 1; a <= 3; a++) { sendMksZero(a); delay(8); }
+        for (int i = 0; i < 3; i++) { zeroOffsetPulses[i] = angleToSteps(i, ang[i]); currentMotorPulses[i] = 0; }
+        restoreWhy = "enc_abs";
+      } else {
+        restoreWhy = "pulses";
+      }
+    }
+  }
+  if (!restoredPose) {                      // не вышло — как раньше: ноль там, где стоим
+    for (int i = 0; i < 3; i++) { currentMotorPulses[i] = 0; zeroOffsetPulses[i] = 0; }
+    sendMksZero(1); delay(10);
+    sendMksZero(2); delay(10);
+    sendMksZero(3); delay(10);
+  }
 
   // Сохранённый ток применяем при каждом включении: драйверы могут
   // хранить своё, но пусть источником истины будет наша память.
@@ -584,7 +791,17 @@ void setup() {
     for (uint8_t a = 1; a <= 3; a++) { sendMksHold(a, driverHoldLevel); delay(BUS_GAP_MS); }
   }
 
-  Serial.print(F("{\"status\":\"ready\",\"synced\":false,\"fw\":\"" FW_VERSION "\",\"bus\":\"rs485\",\"mode\":\"queue\",\"reset\":\""));
+  Serial.print(F("{\"status\":\"ready\",\"synced\":"));
+  Serial.print(restoredPose ? F("true") : F("false"));
+  Serial.print(F(",\"restored\":\"")); Serial.print(restoreWhy); Serial.print(F("\""));
+  if (restoredPose) {
+    Serial.print(F(",\"x\":")); Serial.print(curPos.x, 1);
+    Serial.print(F(",\"y\":")); Serial.print(curPos.y, 1);
+    Serial.print(F(",\"z\":")); Serial.print(curPos.z, 1);
+  }
+  Serial.print(F(",\"fw\":\"" FW_VERSION "\",\"bus\":\"rs485\",\"mode\":\"queue\",\"tof\":"));
+  Serial.print(tofPresent ? F("true") : F("false"));
+  Serial.print(F(",\"reset\":\""));
   switch (esp_reset_reason()) {
     case ESP_RST_TASK_WDT: case ESP_RST_INT_WDT: case ESP_RST_WDT: Serial.print(F("wdt")); break;
     case ESP_RST_PANIC:    Serial.print(F("panic")); break;
@@ -604,6 +821,9 @@ void loop() {
   serviceSettle();      // ждём, пока энкодеры замрут, потом подгон / done
   serviceQueue();       // следующий шаг очереди
   serviceEncPoll();     // в покое — энкодеры живьём
+  serviceTof();         // дальномер: забрать готовый замер, без ожиданий
+  serviceImu();         // наклон и тряска платформы
+  serviceTofCheck();    // не разошлась ли поза с дальномером
   readSerialCommands();
 }
 
@@ -674,6 +894,33 @@ void sendMksCurrent(uint8_t addr, uint16_t mA) {
 // 0x9B ток удержания, 1…8 = 10…80 % от рабочего. В режимах vFOC не действует.
 void sendMksHold(uint8_t addr, uint8_t level) {
   uint8_t buf[5] = {0xFA, addr, 0x9B, level, 0};
+  buf[4] = (buf[0] + buf[1] + buf[2] + buf[3]) & 0xFF;
+  RS485.write(buf, 5);
+}
+
+// 0x9A: автовозврат в ноль при включении драйвера.
+// mode 0 выкл, 1 в заданную сторону, 2 кратчайшим путём; enable 1 — запомнить
+// текущую точку как ноль; speed 0…4 (0 медленнее всего); dir 0 CW, 1 CCW.
+// Предел возврата — 359° вала, у нас это около 112° плеча.
+void sendMksZeroMode(uint8_t addr, uint8_t mode, uint8_t enable, uint8_t speed, uint8_t dir) {
+  uint8_t buf[8] = {0xFA, addr, 0x9A, mode, enable, speed, dir, 0};
+  uint16_t sum = 0;
+  for (uint8_t i = 0; i < 7; i++) sum += buf[i];
+  buf[7] = sum & 0xFF;
+  RS485.write(buf, 8);
+}
+
+// 0x89: внутреннее дробление шага (MPlyer) — меньше вибрации и шума на малых скоростях
+void sendMksMplyer(uint8_t addr, bool on) {
+  uint8_t buf[5] = {0xFA, addr, 0x89, (uint8_t)(on ? 1 : 0), 0};
+  buf[4] = (buf[0] + buf[1] + buf[2] + buf[3]) & 0xFF;
+  RS485.write(buf, 5);
+}
+
+// 0x88: собственная защита драйвера от заклинивания. Сработав, она ОТПУСКАЕТ вал,
+// то есть платформа падает — у нас для этого есть свой сторож, так что держим выключенной.
+void sendMksProtect(uint8_t addr, bool on) {
+  uint8_t buf[5] = {0xFA, addr, 0x88, (uint8_t)(on ? 1 : 0), 0};
   buf[4] = (buf[0] + buf[1] + buf[2] + buf[3]) & 0xFF;
   RS485.write(buf, 5);
 }
@@ -1066,6 +1313,41 @@ void serviceMotion() {
     }
     nextPollMs = now + (guardEnabled ? GUARD_PERIOD_MS : POLL_PERIOD_MS);
   }
+  /*
+   * Дальномер под платформой: просвет меньше порога — стоп и отвод вверх.
+   * Сторожим только ход вниз и случай, когда просвет тает на боковом ходе
+   * (под платформой оказалось что-то выше). Подъём из-под порога не трогаем,
+   * иначе из низкой позиции робот не смог бы выбраться.
+   * Два замера подряд — чтобы одиночный выброс датчика не срывал ход.
+   */
+  bool floorFalling = floorDescent || (floorAtStart > 0 && tofMm < floorAtStart - 5);
+  if (floorMm > 0.0 && tofPresent && tofMm > 0 && (float)tofMm < floorMm && floorFalling) {
+    if (++floorHits >= 2) {
+      floorHits = 0;
+      Serial.print(F("{\"event\":\"floor\",\"mm\":")); Serial.print(tofMm);
+      Serial.print(F(",\"limit\":")); Serial.print(floorMm, 0);
+      Serial.println(F(",\"why\":\"stop\"}"));
+      triggerStall(0, 0.0, "floor");
+      return;
+    }
+  } else {
+    floorHits = 0;
+  }
+
+  // Потолок на ходу: сторожим только подъём, иначе из-за потолка нельзя было бы опуститься.
+  if (ceilMm > 0.0 && tofPresent && tofMm > 0 && (float)tofMm > ceilMm && floorAscent) {
+    if (++ceilHits >= 2) {
+      ceilHits = 0;
+      Serial.print(F("{\"event\":\"ceil\",\"mm\":")); Serial.print(tofMm);
+      Serial.print(F(",\"limit\":")); Serial.print(ceilMm, 0);
+      Serial.println(F(",\"why\":\"stop\"}"));
+      triggerStall(0, 0.0, "ceil");
+      return;
+    }
+  } else {
+    ceilHits = 0;
+  }
+
   if (bumpPin >= 0) {
     if (digitalRead(bumpPin) == (bumpActiveLow ? LOW : HIGH)) {
       if (++bumpCount >= 3) { bumpCount = 0; triggerStall(0, 0.0, "bump"); return; }   // 3 чтения подряд ≈ 3 цикла loop
@@ -1131,6 +1413,7 @@ void emitError(const char* code, int16_t id) {
 }
 
 void emitDone(int16_t id) {
+  savePose(false);                       // поза пригодится после перезагрузки
   Serial.print(F("{\"event\":\"done\""));
   if (id >= 0) { Serial.print(F(",\"id\":")); Serial.print(id); }
   Serial.print(F(",\"x\":")); Serial.print(curPos.x, 1);
@@ -1170,6 +1453,9 @@ void printStatus() {
   Serial.print(vacuumOn ? F("true") : F("false"));
   Serial.print(F(",\"driver_fb\":"));
   Serial.print(driverFeedbackSeen ? F("true") : F("false"));
+  Serial.print(F(",\"tof\":")); Serial.print(tofMm);
+  Serial.print(F(",\"tilt\":"));
+  Serial.print(imuPresent ? max(fabsf(imuRoll - imuRoll0), fabsf(imuPitch - imuPitch0)) : -1.0f, 2);
   Serial.println(F("}"));
 }
 
@@ -1194,7 +1480,7 @@ void printInfo() {
   Serial.print(F(",\"dir\":[")); Serial.print(MOTOR_DIR_SIGN[0]); Serial.print(F(","));
   Serial.print(MOTOR_DIR_SIGN[1]); Serial.print(F(",")); Serial.print(MOTOR_DIR_SIGN[2]); Serial.print(F("]"));
   Serial.print(F(",\"ma\":")); Serial.print(driverCurrentMa);
-  Serial.print(F(",\"hold\":")); Serial.print(driverHoldLevel * 10);
+  Serial.print(F(",\"hold\":")); Serial.print((driverHoldLevel + 1) * 10);
   Serial.print(F(",\"drvmode\":")); Serial.print(driverMode);
   Serial.print(F(",\"verify\":")); Serial.print(verifyAfterMove ? F("true") : F("false"));
   Serial.print(F(",\"errlimit\":")); Serial.print(posErrWarnPulses, 1);
@@ -1202,10 +1488,336 @@ void printInfo() {
   Serial.print(F(",\"retract\":")); Serial.print(retractDeg, 1);
   Serial.print(F(",\"desync\":")); Serial.print(desyncPulses, 0);
   Serial.print(F(",\"bump\":")); Serial.print(bumpPin);
+  Serial.print(F(",\"floor\":")); Serial.print(floorMm, 0);
+  Serial.print(F(",\"ceil\":")); Serial.print(ceilMm, 0);
+  Serial.print(F(",\"tof_off\":")); Serial.print(tofOffMm, 0);
+  Serial.print(F(",\"tof_k\":")); Serial.print(tofScale, 4);
   Serial.print(F(",\"stalls\":")); Serial.print(stallCount);
+  Serial.print(F(",\"tof_ok\":")); Serial.print(tofPresent ? F("true") : F("false"));
+  Serial.print(F(",\"imu_ok\":")); Serial.print(imuPresent ? F("true") : F("false"));
+  Serial.print(F(",\"imu_flip\":")); Serial.print(imuFlip ? F("true") : F("false"));
+  Serial.print(F(",\"vac_low\":")); Serial.print(vacActiveLow ? F("true") : F("false"));
+  Serial.print(F(",\"tof_check\":")); Serial.print(tofCheckTol, 0);
+  Serial.print(F(",\"sag_on\":")); Serial.print(sagOn ? F("true") : F("false"));
+  Serial.print(F(",\"sag_span\":")); Serial.print(sagSpan, 0);
+  Serial.print(F(",\"tof\":")); Serial.print(tofMm);
   Serial.print(F(",\"driver_fb\":"));
   Serial.print(driverFeedbackSeen ? F("true") : F("false"));
   Serial.println(F(",\"zdir\":\"bigger_is_lower\"}"));
+}
+
+
+// =======================================================
+// ДАЛЬНОМЕР VL53L0X (GY-530) — смотрит вниз с платформы (3.6)
+// =======================================================
+/*
+ * Непрерывный режим с периодом TOF_PERIOD_MS. В цикле только проверяем флаг
+ * готовности и забираем результат — никаких блокирующих ожиданий, чтобы не
+ * сбивать 30-мс опрос сторожа. Статусы датчика: 0 ок, 1 сигма (шумно),
+ * 2 слабый сигнал (тёмная цель), 4 вне диапазона. 0…2 принимаем как дистанцию,
+ * остальное → tofMm = −1. Датчик отвалился на ходу (ошибки шины подряд) —
+ * помечаем tofPresent=false и больше шину не трогаем.
+ */
+void tofInit() {
+  // Шину всегда поднимаем заново: повторная Wire.begin() на уже открытой шине
+  // не проходит, и датчик, воткнутый на ходу, так и остаётся ненайденным.
+  Wire.end();
+  Wire.begin(TOF_SDA_PIN, TOF_SCL_PIN, TOF_I2C_HZ);
+  Wire.setTimeOut(20);                          // зависшая шина не должна держать цикл
+  delay(10);                                    // датчику после подачи питания нужно ~1,2 мс
+  tofPresent = false;
+  for (uint8_t attempt = 0; attempt < 2 && !tofPresent; attempt++) {
+    if (attempt) delay(30);
+    tofPresent = tof.begin(VL53L0X_I2C_ADDR, false, &Wire);
+    esp_task_wdt_reset();
+  }
+  if (tofPresent) {
+    // Дальний режим: длинный импульс и низкий порог сигнала — нужен для тёмного полотна
+    // и дистанций больше метра. Бюджет замера 50 мс — компромисс шум/частота.
+    tof.configSensor(Adafruit_VL53L0X::VL53L0X_SENSE_LONG_RANGE);
+    tof.setMeasurementTimingBudgetMicroSeconds(TOF_BUDGET_US);
+    tofPresent = tof.startRangeContinuous(TOF_PERIOD_MS);
+  }
+  tofWinN = 0; tofWinI = 0;
+  tofErrors = 0;
+}
+
+void serviceTof() {
+  uint32_t now = millis();
+  if (!tofPresent) {
+    // Датчик отвалился (передёрнули провод) — поднимаем сами, но только в покое:
+    // begin() с калибровкой занимает ~100 мс, во время движения это сбило бы опрос сторожа.
+    if (isMoving || stallActive || qCount > 0) return;
+    if (now < tofRetryMs) return;
+    tofRetryMs = now + TOF_RETRY_MS;
+    if (!tofProbe()) return;        // на шине его нет — не трогаем её зря, там живёт MPU6050
+    tofInit();
+    if (tofPresent) Serial.println(F("{\"event\":\"tof_back\"}"));
+    return;
+  }
+  if (now - tofPollMs < TOF_POLL_MS) return;
+  tofPollMs = now;
+  if (!tof.isRangeComplete()) return;
+  uint16_t mm = tof.readRangeResult();          // 0xFFFF при ошибке шины или статусе 4
+  tofStatus = tof.readRangeStatus();
+  tofReads++;
+  if (tof.timeoutOccurred() || tof.Status != VL53L0X_ERROR_NONE) {
+    tofMm = -1;
+    if (++tofErrors >= 50) {
+      tofPresent = false; tofRetryMs = now + TOF_RETRY_MS;
+      Serial.println(F("{\"event\":\"tof_lost\"}"));
+    }
+    return;
+  }
+  tofErrors = 0;
+  tofRawMm = (int16_t)(mm > 32000 ? 32000 : mm);
+  if (tofStatus <= 2 && mm < 8000) {
+    // Медиана последних TOF_WIN замеров: на дальних дистанциях датчик даёт одиночные
+    // выбросы в десятки миллиметров, они срывали бы и показания, и защиту.
+    tofWin[tofWinI] = tofRawMm;
+    tofWinI = (tofWinI + 1) % TOF_WIN;
+    if (tofWinN < TOF_WIN) tofWinN++;
+    int16_t srt[TOF_WIN];
+    for (uint8_t i = 0; i < tofWinN; i++) srt[i] = tofWin[i];
+    for (uint8_t i = 1; i < tofWinN; i++) {           // вставками: окно короткое
+      int16_t v = srt[i]; int8_t j = (int8_t)i - 1;
+      while (j >= 0 && srt[j] > v) { srt[j + 1] = srt[j]; j--; }
+      srt[j + 1] = v;
+    }
+    tofSpread = tofWinN ? (int16_t)(srt[tofWinN - 1] - srt[0]) : 0;
+    float clear = (float)srt[tofWinN / 2] * tofScale - tofOffMm;   // зазор = медиана × масштаб − поправка монтажа
+    tofMm = (int16_t)(clear > 0.0f ? clear + 0.5f : 0);
+    tofLastMs = now;
+  } else {
+    tofMm = -1; tofWinN = 0; tofWinI = 0;
+  }
+}
+
+// Сканер шины: {"type":"i2c"} — на штатных пинах; {"type":"i2c","sda":21,"scl":22} — на любых
+// (для проверки, не перепутаны ли провода). После скана на чужих пинах шина возвращается на штатные.
+// Внешняя подтяжка на линии: коротко прижимаем провод к земле, отпускаем БЕЗ внутренней
+// подтяжки и смотрим, поднялся ли сам. 1 = есть резистор к питанию (модуль запитан), 0 = нет.
+static int extPullup(int pin) {
+  pinMode(pin, OUTPUT); digitalWrite(pin, LOW); delay(1);
+  pinMode(pin, INPUT); delayMicroseconds(100);
+  return digitalRead(pin);
+}
+
+void i2cScan(int sda, int scl, uint32_t hz) {
+  Wire.end();
+  // Уровни линий в покое с внутренней подтяжкой: 0 = кто-то снаружи держит провод внизу
+  pinMode(sda, INPUT_PULLUP); pinMode(scl, INPUT_PULLUP); delay(5);
+  int idleSda = digitalRead(sda), idleScl = digitalRead(scl);
+  int pullSda = extPullup(sda), pullScl = extPullup(scl);
+  Wire.begin(sda, scl, hz);
+  Wire.setTimeOut(20);
+  Serial.print(F("{\"status\":\"i2c\",\"sda\":")); Serial.print(sda);
+  Serial.print(F(",\"scl\":")); Serial.print(scl);
+  Serial.print(F(",\"hz\":")); Serial.print(hz);
+  Serial.print(F(",\"pullup_sda\":")); Serial.print(pullSda);
+  Serial.print(F(",\"pullup_scl\":")); Serial.print(pullScl);
+  Serial.print(F(",\"found\":["));
+  bool first = true;
+  for (uint8_t a = 1; a < 127; a++) {
+    Wire.beginTransmission(a);
+    if (Wire.endTransmission() == 0) {
+      if (!first) Serial.print(F(","));
+      Serial.print(a); first = false;
+    }
+    esp_task_wdt_reset();
+  }
+  Serial.print(F("],\"idle_sda\":"));   Serial.print(idleSda);
+  Serial.print(F(",\"idle_scl\":"));    Serial.print(idleScl);
+  Serial.print(F(",\"sda_level\":"));   Serial.print(digitalRead(sda));
+  Serial.print(F(",\"scl_level\":"));   Serial.print(digitalRead(scl));
+  Serial.println(F("}"));
+  if (sda != TOF_SDA_PIN || scl != TOF_SCL_PIN) { Wire.end(); Wire.begin(TOF_SDA_PIN, TOF_SCL_PIN, TOF_I2C_HZ); Wire.setTimeOut(20); }
+  if (!tofPresent) tofInit();               // вдруг датчик появился
+}
+
+// Разовый замер с полной телеметрией: signal — сколько света вернулось (Mcps),
+// ambient — фоновая засветка, spad — сколько ячеек приёмника задействовано.
+// signal ≈ 0 при ambient ≈ 0 = на приёмник вообще ничего не попадает (плёнка на окошке,
+// излучатель не работает). ambient > 0 при signal ≈ 0 = свет видит, отражения нет.
+void printTofDiag() {
+  if (!tofPresent) { Serial.println(F("{\"status\":\"tof_diag\",\"ok\":false}")); return; }
+  tof.stopRangeContinuous();
+  delay(5);
+  VL53L0X_RangingMeasurementData_t m;
+  tof.rangingTest(&m, false);
+  Serial.print(F("{\"status\":\"tof_diag\",\"ok\":true,\"mm\":")); Serial.print(m.RangeMilliMeter);
+  Serial.print(F(",\"st\":"));      Serial.print(m.RangeStatus);
+  Serial.print(F(",\"dmax\":"));    Serial.print(m.RangeDMaxMilliMeter);
+  Serial.print(F(",\"signal\":"));  Serial.print(m.SignalRateRtnMegaCps / 65536.0, 3);
+  Serial.print(F(",\"ambient\":")); Serial.print(m.AmbientRateRtnMegaCps / 65536.0, 3);
+  Serial.print(F(",\"spad\":"));    Serial.print(m.EffectiveSpadRtnCount / 256.0, 1);
+  Serial.print(F(",\"vcsel_pre\":"));   Serial.print(tof.getVcselPulsePeriod(VL53L0X_VCSEL_PERIOD_PRE_RANGE));
+  Serial.print(F(",\"vcsel_final\":")); Serial.print(tof.getVcselPulsePeriod(VL53L0X_VCSEL_PERIOD_FINAL_RANGE));
+  Serial.println(F("}"));
+  tof.startRangeContinuous(TOF_PERIOD_MS);
+}
+
+
+void savePose(bool force) {
+  if (!positionSynced) return;
+  uint32_t now = millis();
+  if (!force && poseSaveMs && now - poseSaveMs < POSE_SAVE_PERIOD_MS) return;
+  poseSaveMs = now;
+  prefs.begin("delta", false);
+  prefs.putFloat("pz_x", curPos.x);
+  prefs.putFloat("pz_y", curPos.y);
+  prefs.putFloat("pz_z", curPos.z);
+  prefs.putBytes("pz_off", zeroOffsetPulses, sizeof(zeroOffsetPulses));
+  uint16_t raw[3] = { drvEncRaw[1], drvEncRaw[2], drvEncRaw[3] };
+  prefs.putBytes("pz_raw", raw, sizeof(raw));
+  prefs.putShort("pz_tof", tofPresent ? tofMm : (int16_t)-1);
+  prefs.putBool("pz_ok", true);
+  prefs.end();
+}
+
+void loadPose() {
+  prefs.begin("delta", true);
+  poseSaved = prefs.getBool("pz_ok", false);
+  if (poseSaved) {
+    savedX = prefs.getFloat("pz_x", 0);
+    savedY = prefs.getFloat("pz_y", 0);
+    savedZ = prefs.getFloat("pz_z", 0);
+    prefs.getBytes("pz_off", savedZeroOff, sizeof(savedZeroOff));
+    prefs.getBytes("pz_raw", savedEncRaw, sizeof(savedEncRaw));
+    savedTof = prefs.getShort("pz_tof", -1);
+  }
+  prefs.end();
+}
+
+bool tofProbe() {
+  Wire.beginTransmission(VL53L0X_I2C_ADDR);
+  return Wire.endTransmission() == 0;
+}
+
+// =======================================================
+// MPU6050 (GY-521) — наклон и тряска платформы (3.6)
+// =======================================================
+/*
+ * Регистры напрямую, без библиотеки: WHO_AM_I 0x75, пробуждение 0x6B = 0,
+ * фильтр 44 Гц, диапазоны +-2 g и +-250 °/с. Чтение 14 байт одним блоком ~1,5 мс
+ * на 100 кГц — в цикл вписывается, опрос сторожа упора не сдвигает.
+ * Углы считаем из вектора тяжести: платформа дельты не вращается, поэтому
+ * акселерометра достаточно, гироскоп держим для контроля рывков.
+ */
+static bool imuWrite(uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(IMU_ADDR);
+  Wire.write(reg); Wire.write(val);
+  return Wire.endTransmission() == 0;
+}
+
+static bool imuReadBytes(uint8_t reg, uint8_t* buf, uint8_t len) {
+  Wire.beginTransmission(IMU_ADDR);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((int)IMU_ADDR, (int)len, (int)true) != len) return false;
+  for (uint8_t i = 0; i < len; i++) buf[i] = Wire.read();
+  return true;
+}
+
+void imuInit() {
+  imuPresent = false;
+  uint8_t who = 0;
+  if (!imuReadBytes(0x75, &who, 1)) return;
+  if (who != 0x68 && who != 0x69 && who != 0x70 && who != 0x71 && who != 0x73) return;  // MPU6050/6500/9250
+  imuWrite(0x6B, 0x80); delay(60);       // сброс
+  imuWrite(0x6B, 0x01); delay(10);       // просыпаемся, такт от гироскопа X
+  imuWrite(0x1A, 0x03);                  // фильтр 44 Гц: срезает звон моторов
+  imuWrite(0x19, 0x09);                  // частота выдачи 100 Гц
+  imuWrite(0x1B, 0x00);                  // гироскоп +-250 °/с
+  imuWrite(0x1C, 0x00);                  // акселерометр +-2 g
+  imuPresent = true; imuErrors = 0;
+}
+
+void serviceImu() {
+  uint32_t now = millis();
+  if (!imuPresent) {
+    if (isMoving || stallActive || qCount > 0) return;
+    if (now < imuRetryMs) return;
+    imuRetryMs = now + IMU_RETRY_MS;
+    imuInit();
+    if (imuPresent) Serial.println(F("{\"event\":\"imu_back\"}"));
+    return;
+  }
+  if (now - imuPollMs < IMU_POLL_MS) return;
+  imuPollMs = now;
+  uint8_t b[14];
+  if (!imuReadBytes(0x3B, b, 14)) {
+    if (++imuErrors >= 25) { imuPresent = false; imuRetryMs = now + IMU_RETRY_MS; Serial.println(F("{\"event\":\"imu_lost\"}")); }
+    return;
+  }
+  imuErrors = 0; imuReads++;
+  int16_t ax = (b[0] << 8) | b[1], ay = (b[2] << 8) | b[3], az = (b[4] << 8) | b[5];
+  int16_t tp = (b[6] << 8) | b[7];
+  int16_t gx = (b[8] << 8) | b[9], gy = (b[10] << 8) | b[11], gz = (b[12] << 8) | b[13];
+  imuAcc[0] = ax / 16384.0f; imuAcc[1] = ay / 16384.0f; imuAcc[2] = az / 16384.0f;
+  imuGyro[0] = gx / 131.0f;  imuGyro[1] = gy / 131.0f;  imuGyro[2] = gz / 131.0f;
+  imuTempC = tp / 340.0f + 36.53f;
+  if (imuFlip) {                                   // поворот на 180° вокруг оси X
+    imuAcc[1] = -imuAcc[1];  imuAcc[2] = -imuAcc[2];
+    imuGyro[1] = -imuGyro[1]; imuGyro[2] = -imuGyro[2];
+  }
+  float mag = sqrtf(imuAcc[0] * imuAcc[0] + imuAcc[1] * imuAcc[1] + imuAcc[2] * imuAcc[2]);
+  imuVib += 0.1f * (fabsf(mag - 1.0f) - imuVib);          // сглаживание, постоянная ~0,2 с
+  imuAngles();
+}
+
+void imuAngles() {
+  imuRoll  = atan2f(imuAcc[1], imuAcc[2]) * 180.0f / PI;
+  imuPitch = atan2f(-imuAcc[0], sqrtf(imuAcc[1] * imuAcc[1] + imuAcc[2] * imuAcc[2])) * 180.0f / PI;
+}
+
+void printImu() {
+  Serial.print(F("{\"status\":\"imu\",\"ok\":")); Serial.print(imuPresent ? F("true") : F("false"));
+  Serial.print(F(",\"roll\":"));   Serial.print(imuRoll - imuRoll0, 2);
+  Serial.print(F(",\"pitch\":"));  Serial.print(imuPitch - imuPitch0, 2);
+  Serial.print(F(",\"roll_raw\":"));  Serial.print(imuRoll, 2);
+  Serial.print(F(",\"pitch_raw\":")); Serial.print(imuPitch, 2);
+  Serial.print(F(",\"acc\":[")); Serial.print(imuAcc[0], 3); Serial.print(F(","));
+  Serial.print(imuAcc[1], 3); Serial.print(F(",")); Serial.print(imuAcc[2], 3); Serial.print(F("]"));
+  Serial.print(F(",\"gyro\":[")); Serial.print(imuGyro[0], 1); Serial.print(F(","));
+  Serial.print(imuGyro[1], 1); Serial.print(F(",")); Serial.print(imuGyro[2], 1); Serial.print(F("]"));
+  Serial.print(F(",\"flip\":")); Serial.print(imuFlip ? F("true") : F("false"));
+  Serial.print(F(",\"vib\":")); Serial.print(imuVib, 4);
+  Serial.print(F(",\"temp\":")); Serial.print(imuTempC, 1);
+  Serial.print(F(",\"n\":")); Serial.print(imuReads);
+  Serial.println(F("}"));
+}
+
+/*
+ * Сверка позы с дальномером на стоянке. Ожидаемый просвет считаем от запомненного
+ * уровня пола; если фактический расходится больше допуска шесть замеров подряд,
+ * значит платформа уехала мимо ведома платы — сбрасываем синхронизацию.
+ */
+void serviceTofCheck() {
+  if (!positionSynced || floorRef <= 0.0 || !tofPresent || tofMm <= 0) { tofMismatch = 0; return; }
+  if (isMoving || settling || qCount > 0 || stallActive) { tofMismatch = 0; return; }
+  float expect = floorRef - (curPos.z - sagAt(curPos.x, curPos.y));
+  if (tofCheckTol <= 0.0) { tofMismatch = 0; return; }
+  if (fabs(expect - (float)tofMm) <= tofCheckTol) { tofMismatch = 0; return; }
+  if (++tofMismatch < TOF_CHECK_NEED) return;
+  tofMismatch = 0;
+  positionSynced = false;
+  Serial.print(F("{\"event\":\"tof_desync\",\"expect\":")); Serial.print(expect, 0);
+  Serial.print(F(",\"mm\":")); Serial.print(tofMm);
+  Serial.println(F(",\"msg\":\"просвет разошёлся с позой — платформа уехала, нужен setpos\"}"));
+}
+
+void printTof() {
+  Serial.print(F("{\"status\":\"tof\",\"ok\":")); Serial.print(tofPresent ? F("true") : F("false"));
+  Serial.print(F(",\"mm\":")); Serial.print(tofMm);
+  Serial.print(F(",\"raw\":")); Serial.print(tofRawMm);
+  Serial.print(F(",\"off\":")); Serial.print(tofOffMm, 0);
+  Serial.print(F(",\"k\":")); Serial.print(tofScale, 4);
+  Serial.print(F(",\"spread\":")); Serial.print(tofSpread);
+  Serial.print(F(",\"st\":")); Serial.print(tofStatus);
+  Serial.print(F(",\"n\":")); Serial.print(tofReads);
+  Serial.print(F(",\"age_ms\":")); Serial.print(tofLastMs ? (long)(millis() - tofLastMs) : -1L);
+  Serial.println(F("}"));
 }
 
 // =======================================================
@@ -1238,6 +1850,23 @@ float delta_calcAngle(float x, float y, float ikZ, float angle_deg) {
   return deg;
 }
 
+// Поправка просадки в точке (x, y): билинейно по сетке, за краем — значение края.
+float sagAt(float x, float y) {
+  if (!sagOn || sagSpan <= 0.0) return 0.0;
+  float step = 2.0 * sagSpan / (SAG_N - 1);
+  float fx = (x + sagSpan) / step, fy = (y + sagSpan) / step;
+  if (fx < 0) fx = 0;
+  if (fx > SAG_N - 1) fx = SAG_N - 1;
+  if (fy < 0) fy = 0;
+  if (fy > SAG_N - 1) fy = SAG_N - 1;
+  int i0 = (int)fx, j0 = (int)fy;
+  int i1 = i0 < SAG_N - 1 ? i0 + 1 : i0, j1 = j0 < SAG_N - 1 ? j0 + 1 : j0;
+  float tx = fx - i0, ty = fy - j0;
+  float a = sagGrid[j0 * SAG_N + i0], b = sagGrid[j0 * SAG_N + i1];
+  float c = sagGrid[j1 * SAG_N + i0], d = sagGrid[j1 * SAG_N + i1];
+  return (a * (1 - tx) + b * tx) * (1 - ty) + (c * (1 - tx) + d * tx) * ty;
+}
+
 bool calculateAngles(float x, float y, float userZ, float angles[3], bool printErrors) {
   if (fabs(x) > X_LIMIT_MM || fabs(y) > Y_LIMIT_MM) {
     if (printErrors) Serial.println(F("{\"error\":\"XY_OUT_OF_RANGE\"}"));
@@ -1248,7 +1877,8 @@ bool calculateAngles(float x, float y, float userZ, float angles[3], bool printE
     return false;
   }
 
-  float ikZ = IK_Z_SIGN * userZ;
+  // Просадку компенсируем до решения обратной задачи: целимся выше на её величину
+  float ikZ = IK_Z_SIGN * (userZ - sagAt(x, y));
   for (int i = 0; i < 3; i++) {
     angles[i] = delta_calcAngle(x, y, ikZ, MOTOR_ANGLES[i]);
     if (isnan(angles[i])) {
@@ -1395,6 +2025,10 @@ bool startCartesianMove(float x, float y, float z, int16_t id) {
   lastFbSource = "driver";
   shaftMaxDeg = 0.0;
   for (int i = 0; i < 4; i++) guardHits[i] = 0;
+  floorDescent = (z > curPos.z + 0.05);        // куда идём по высоте — решает, сторожить ли просвет
+  floorAscent  = (z < curPos.z - 0.05);
+  floorAtStart = tofMm;
+  floorHits = 0; ceilHits = 0;
 
   // паузы — чтобы ответ «поехал» одного драйвера не столкнулся с кадром другому
   sendMksAbsMove(1, currentMotorPulses[0], rpm[0], acc[0]); delay(BUS_GAP_MS);
@@ -1593,11 +2227,9 @@ void setGripper(int angle) {
 
 void setVacuum(bool on) {
   vacuumOn = on;
-#if VACUUM_ACTIVE_HIGH
-  digitalWrite(VACUUM_PIN, on ? HIGH : LOW);
-#else
-  digitalWrite(VACUUM_PIN, on ? LOW : HIGH);
-#endif
+  // Дешёвые модули реле включаются низким уровнем. Полярность — в настройке,
+  // чтобы менять без перепрошивки: config {"vac_low": true/false}.
+  digitalWrite(VACUUM_PIN, (on != vacActiveLow) ? HIGH : LOW);
 }
 
 // =======================================================
@@ -1646,6 +2278,23 @@ bool enqueueMove(float x, float y, float z, int16_t id, bool last) {
     if (fabs(x) > X_LIMIT_MM || fabs(y) > Y_LIMIT_MM) emitError("XY_OUT_OF_RANGE", id);
     else if (z < zLo() || z > zHi())                  emitError("Z_OUT_OF_RANGE", id);
     else                                              emitError("UNREACHABLE", id);
+    return false;
+  }
+  // Потолок: выше заданного просвета не поднимаемся (рабочая зона сверху).
+  if (ceilMm > 0.0 && tofPresent && tofMm > 0 && (float)tofMm > ceilMm && z < relBase().z - 0.05) {
+    emitError("CEIL_BLOCK", id);
+    Serial.print(F("{\"event\":\"ceil\",\"mm\":")); Serial.print(tofMm);
+    Serial.print(F(",\"limit\":")); Serial.print(ceilMm, 0);
+    Serial.println(F(",\"why\":\"block\"}"));
+    return false;
+  }
+  // Защита от упора вниз: если дальномер уже видит меньше просвета, ход «ниже» не принимаем.
+  // Z больше = ниже; сравниваем с концом уже набранной очереди, а не с текущей точкой.
+  if (floorMm > 0.0 && tofPresent && tofMm > 0 && (float)tofMm < floorMm && z > relBase().z + 0.05) {
+    emitError("FLOOR_BLOCK", id);
+    Serial.print(F("{\"event\":\"floor\",\"mm\":")); Serial.print(tofMm);
+    Serial.print(F(",\"limit\":")); Serial.print(floorMm, 0);
+    Serial.println(F(",\"why\":\"block\"}"));
     return false;
   }
   if (!queuePush(STEP_MOVE, x, y, z, 0.0, id, last)) {
@@ -1864,9 +2513,10 @@ void processJsonCommand(const char* json) {
       any = true;
     }
     if (!doc["hold"].isNull()) {
-      int lvl = doc["hold"].as<int>();           // 1..8 или проценты 10..80
-      if (lvl >= 10) lvl /= 10;
-      if (lvl < 1 || lvl > 8) { emitError("BAD_HOLD", id); return; }
+      // По мануалу уровни 0…8 значат 10…90 %: ступень = проценты/10 − 1
+      int lvl = doc["hold"].as<int>();
+      if (lvl >= 10) lvl = lvl / 10 - 1;
+      if (lvl < 0 || lvl > 8) { emitError("BAD_HOLD", id); return; }
       driverHoldLevel = (uint8_t)lvl;
       for (uint8_t a = 1; a <= 3; a++) { sendMksHold(a, driverHoldLevel); delay(BUS_GAP_MS + 6); }
       any = true;
@@ -1884,7 +2534,7 @@ void processJsonCommand(const char* json) {
     while (millis() - t0 < 120) pollRs485();
     if (doc["save"] | false) saveConfig();
     Serial.print(F("{\"status\":\"current_ok\",\"ma\":")); Serial.print(driverCurrentMa);
-    Serial.print(F(",\"hold\":")); Serial.print(driverHoldLevel * 10);
+    Serial.print(F(",\"hold\":")); Serial.print((driverHoldLevel + 1) * 10);
     Serial.print(F(",\"drvmode\":")); Serial.print(driverMode);
     Serial.print(F(",\"ack\":[")); 
     Serial.print((driverAck & 1) ? 1 : 0); Serial.print(F(","));
@@ -1898,11 +2548,269 @@ void processJsonCommand(const char* json) {
   // ---- диагностика драйверов ----
   if (!strcmp(type, "drv")) { printDriverDiag(); return; }
 
+  // ---- дальномер под платформой ----
+  if (!strcmp(type, "tof")) { printTof(); return; }
+  if (!strcmp(type, "tof_diag")) { printTofDiag(); return; }
+  // Двухточечная привязка датчика: два сырых замера и два настоящих расстояния (линейкой).
+  // Считаем масштаб и смещение: зазор = сырое × k − off.
+  if (!strcmp(type, "tof_cal")) {
+    float r1 = doc["raw1"] | 0.0f, t1 = doc["true1"] | 0.0f;
+    float r2 = doc["raw2"] | 0.0f, t2 = doc["true2"] | 0.0f;
+    if (r1 <= 0 || r2 <= 0 || fabsf(r1 - r2) < 20.0f) { emitError("BAD_CAL", doc["id"] | -1); return; }
+    float k = (t1 - t2) / (r1 - r2);
+    if (k < 0.5f || k > 2.0f) { emitError("BAD_CAL", doc["id"] | -1); return; }
+    tofScale = k;
+    tofOffMm = r1 * k - t1;
+    prefs.begin("delta", false);
+    prefs.putFloat("tof_k", tofScale); prefs.putFloat("tof_off", tofOffMm);
+    prefs.end();
+    Serial.print(F("{\"status\":\"tof_cal\",\"k\":")); Serial.print(tofScale, 4);
+    Serial.print(F(",\"off\":")); Serial.print(tofOffMm, 1);
+    Serial.println(F("}"));
+    return;
+  }
+  if (!strcmp(type, "tof_zero")) {                 // привязка: сейчас под платформой ровно mm (по умолчанию 0)
+    if (!tofPresent || tofRawMm <= 0) { emitError("NO_TOF", doc["id"] | -1); return; }
+    float now_mm = doc["mm"] | 0.0f;
+    tofOffMm = (float)tofRawMm * tofScale - now_mm;
+    prefs.begin("delta", false); prefs.putFloat("tof_off", tofOffMm); prefs.end();
+    float clear = (float)tofRawMm * tofScale - tofOffMm;
+    tofMm = (int16_t)(clear > 0.0f ? clear + 0.5f : 0);
+    Serial.print(F("{\"status\":\"tof_zero\",\"raw\":")); Serial.print(tofRawMm);
+    Serial.print(F(",\"off\":")); Serial.print(tofOffMm, 0);
+    Serial.print(F(",\"mm\":")); Serial.print(tofMm);
+    Serial.println(F("}"));
+    return;
+  }
+  // ---- разовый подгон по энкодерам (когда автоподгон выключен) ----
+  if (!strcmp(type, "fix")) {
+    if (!positionSynced) { emitError("NEED_SETPOS", id); return; }
+    if (isMoving || settling || qCount > 0) { emitError("BUSY", id); return; }
+    if (!lastEncValid) { emitError("NO_ENC", id); return; }
+    fixPass = 0;
+    if (startFixPass()) {
+      activeId = id; activeLast = true;
+      isMoving = true;
+    } else {
+      Serial.print(F("{\"status\":\"fix_skip\",\"err\":["));
+      Serial.print(lastErrPulses[0], 1); Serial.print(F(","));
+      Serial.print(lastErrPulses[1], 1); Serial.print(F(","));
+      Serial.print(lastErrPulses[2], 1);
+      Serial.print(F("],\"limit\":")); Serial.print(posErrWarnPulses, 1);
+      Serial.println(F("}"));
+    }
+    return;
+  }
+  if (!strcmp(type, "imu")) { printImu(); return; }
+  // ---- карта просадки: загрузка сетки, включение, просмотр ----
+  if (!strcmp(type, "sag")) {
+    JsonArray g = doc["grid"];
+    if (!g.isNull()) {
+      if (g.size() != SAG_N * SAG_N) { emitError("BAD_SAG", doc["id"] | -1); return; }
+      uint8_t i = 0;
+      for (JsonVariant v : g) {
+        float val = v.as<float>();
+        if (val < -200.0 || val > 200.0) { emitError("BAD_SAG", doc["id"] | -1); return; }
+        sagGrid[i++] = val;
+      }
+    }
+    if (!doc["span"].isNull()) {
+      float sp = doc["span"].as<float>();
+      if (sp >= 20.0 && sp <= 1000.0) sagSpan = sp;
+    }
+    if (!doc["on"].isNull()) sagOn = doc["on"].as<bool>();
+    if (doc["save"] | false) {
+      prefs.begin("delta", false);
+      prefs.putBool("sag_on", sagOn); prefs.putFloat("sag_span", sagSpan);
+      prefs.putBytes("sag7", sagGrid, sizeof(sagGrid));
+      prefs.end();
+    }
+    Serial.print(F("{\"status\":\"sag\",\"on\":")); Serial.print(sagOn ? F("true") : F("false"));
+    Serial.print(F(",\"span\":")); Serial.print(sagSpan, 0);
+    Serial.print(F(",\"grid\":["));
+    for (uint8_t i = 0; i < SAG_N * SAG_N; i++) {
+      if (i) Serial.print(F(","));
+      Serial.print(sagGrid[i], 1);
+    }
+    Serial.println(F("]}"));
+    return;
+  }
+  if (!strcmp(type, "imu_flip")) {                 // датчик привинчен вверх ногами
+    imuFlip = doc["on"] | true;
+    imuAcc[1] = -imuAcc[1]; imuAcc[2] = -imuAcc[2];
+    imuGyro[1] = -imuGyro[1]; imuGyro[2] = -imuGyro[2];
+    imuAngles();
+    prefs.begin("delta", false); prefs.putBool("imu_f", imuFlip); prefs.end();
+    printImu();
+    return;
+  }
+  if (!strcmp(type, "imu_zero")) {                 // принять текущий наклон за ноль
+    if (!imuPresent) { emitError("NO_IMU", doc["id"] | -1); return; }
+    if (imuAcc[2] < 0.0f) {                        // тяжесть смотрит в минус — датчик перевёрнут
+      imuFlip = !imuFlip;
+      imuAcc[1] = -imuAcc[1]; imuAcc[2] = -imuAcc[2];
+      imuGyro[1] = -imuGyro[1]; imuGyro[2] = -imuGyro[2];
+      imuAngles();
+    }
+    imuRoll0 = imuRoll; imuPitch0 = imuPitch;
+    prefs.begin("delta", false);
+    prefs.putBool("imu_f", imuFlip);
+    prefs.putFloat("imu_r", imuRoll0); prefs.putFloat("imu_p", imuPitch0);
+    prefs.end();
+    Serial.print(F("{\"status\":\"imu_zero\",\"roll\":")); Serial.print(imuRoll0, 2);
+    Serial.print(F(",\"pitch\":")); Serial.print(imuPitch0, 2);
+    Serial.print(F(",\"flip\":")); Serial.print(imuFlip ? F("true") : F("false"));
+    Serial.println(F("}"));
+    return;
+  }
+  if (!strcmp(type, "imu_reinit")) { imuInit(); printImu(); return; }
+  if (!strcmp(type, "tof_reinit")) {              // переинициализация; debug=true — вывод библиотеки
+    bool dbg = doc["debug"] | false;
+    tofPresent = false; tofMm = -1; tofRawMm = -1; tofStatus = 255; tofReads = 0;
+    Wire.end(); Wire.begin(TOF_SDA_PIN, TOF_SCL_PIN, TOF_I2C_HZ); Wire.setTimeOut(20);
+    bool ok = tof.begin(VL53L0X_I2C_ADDR, dbg, &Wire);
+    if (ok) {
+      tof.configSensor(Adafruit_VL53L0X::VL53L0X_SENSE_LONG_RANGE);
+      tof.setMeasurementTimingBudgetMicroSeconds(TOF_BUDGET_US);
+      ok = tof.startRangeContinuous(TOF_PERIOD_MS);
+    }
+    tofPresent = ok; tofErrors = 0;
+    Serial.print(F("{\"status\":\"tof_reinit\",\"ok\":")); Serial.print(ok ? F("true") : F("false"));
+    Serial.print(F(",\"err\":")); Serial.print((int)tof.Status);
+    Serial.println(F("}"));
+    return;
+  }
+  // ---- поиск, на каких ножках сидят провода с внешней подтяжкой (SDA/SCL запитанного модуля) ----
+  // ---- что держит линию внизу: жёсткая земля или незапитанный модуль ----
+  // Коротко выдаём на ножку единицу и читаем уровень пада: остался 0 = провод на земле;
+  // стал 1 = линия просто «висит» через защиту незапитанной микросхемы.
+  // ---- сколько микросекунд линия поднимается из нуля: это ёмкость кабеля на подтяжку ----
+  // Меньше 1 мкс — кабель короткий; 3–10 мкс — предел для 100 кГц; больше — шина не работает.
+  if (!strcmp(type, "linetest")) {
+    Wire.end();
+    Serial.print(F("{\"status\":\"linetest\""));
+    const int pins[2] = { TOF_SDA_PIN, TOF_SCL_PIN };
+    const char* names[2] = { "sda_us", "scl_us" };
+    for (uint8_t k = 0; k < 2; k++) {
+      uint32_t worst = 0; bool stuck = false;
+      for (uint8_t rep = 0; rep < 5; rep++) {
+        pinMode(pins[k], OUTPUT); digitalWrite(pins[k], LOW); delayMicroseconds(50);
+        pinMode(pins[k], INPUT);
+        uint32_t t0 = micros(), dt = 0;
+        while (digitalRead(pins[k]) == LOW) {
+          dt = micros() - t0;
+          if (dt > 2000) { stuck = true; break; }
+        }
+        if (dt > worst) worst = dt;
+        delayMicroseconds(200);
+      }
+      Serial.print(F(",\"")); Serial.print(names[k]); Serial.print(F("\":"));
+      if (stuck) Serial.print(F("-1")); else Serial.print(worst);
+    }
+    Serial.println(F("}"));
+    Wire.begin(TOF_SDA_PIN, TOF_SCL_PIN, TOF_I2C_HZ); Wire.setTimeOut(20);
+    return;
+  }
+
+  if (!strcmp(type, "pintest")) {
+    int pin = doc["pin"] | TOF_SDA_PIN;
+    if (pin < 0 || pin > 33 || pin == RS485_RX_PIN || pin == RS485_TX_PIN || pin == RS485_RTS_PIN
+        || pin == GRIPPER_PIN || (pin >= 6 && pin <= 11) || pin == 1 || pin == 3) {
+      emitError("BAD_PIN", doc["id"] | -1); return;
+    }
+    Wire.end();
+    pinMode(pin, INPUT_PULLUP); delay(2);
+    int withPull = digitalRead(pin);
+    pinMode(pin, OUTPUT); digitalWrite(pin, HIGH); delayMicroseconds(300);
+    int driven = digitalRead(pin);                       // пад читается и в режиме выхода
+    pinMode(pin, INPUT); delayMicroseconds(300);
+    int floatLvl = digitalRead(pin);
+    Serial.print(F("{\"status\":\"pintest\",\"pin\":")); Serial.print(pin);
+    Serial.print(F(",\"pullup\":")); Serial.print(withPull);
+    Serial.print(F(",\"driven_high\":")); Serial.print(driven);
+    Serial.print(F(",\"floating\":")); Serial.print(floatLvl);
+    Serial.println(F("}"));
+    if (pin == VACUUM_PIN) { pinMode(VACUUM_PIN, OUTPUT); setVacuum(vacuumOn); }
+    Wire.begin(TOF_SDA_PIN, TOF_SCL_PIN, TOF_I2C_HZ); Wire.setTimeOut(20);
+    return;
+  }
+
+  if (!strcmp(type, "pins")) {
+    static const int8_t probe[] = {21, 22, 32, 33, 25, 26, 27, 14, 12, 16, 17, 18, 23, 2, 4};   // GPIO0 не трогаем: на плате своя подтяжка
+    Wire.end();
+    // По каждой ножке: p = поднялась ли сама после прижатия к земле (внешняя подтяжка = модуль запитан),
+    // i = уровень с внутренней подтяжкой (0 = провод сидит на земле)
+    Serial.print(F("{\"status\":\"pins\",\"pullup\":["));
+    bool first = true;
+    for (uint8_t i = 0; i < sizeof(probe); i++) {
+      if (extPullup(probe[i])) { if (!first) Serial.print(F(",")); Serial.print(probe[i]); first = false; }
+    }
+    Serial.print(F("],\"low\":["));
+    first = true;
+    for (uint8_t i = 0; i < sizeof(probe); i++) {
+      pinMode(probe[i], INPUT_PULLUP); delayMicroseconds(200);
+      if (digitalRead(probe[i]) == LOW) { if (!first) Serial.print(F(",")); Serial.print(probe[i]); first = false; }
+    }
+    Serial.println(F("]}"));
+    pinMode(VACUUM_PIN, OUTPUT); setVacuum(vacuumOn);          // вернуть выход присоски
+    Wire.begin(TOF_SDA_PIN, TOF_SCL_PIN, TOF_I2C_HZ); Wire.setTimeOut(20);
+    return;
+  }
+  if (!strcmp(type, "i2c")) {
+    int sda = doc["sda"] | TOF_SDA_PIN, scl = doc["scl"] | TOF_SCL_PIN;
+    auto pinBad = [](int b) { return b < 0 || b > 33 || b == RS485_RX_PIN || b == RS485_TX_PIN || b == RS485_RTS_PIN
+                                  || b == GRIPPER_PIN || (b >= 6 && b <= 11) || b == 1 || b == 3; };   // 34–39 только вход
+    if (pinBad(sda) || pinBad(scl) || sda == scl) { emitError("BAD_PIN", doc["id"] | -1); return; }
+    uint32_t hz = doc["hz"] | (uint32_t)TOF_I2C_HZ;
+    if (hz < 1000 || hz > 400000) hz = TOF_I2C_HZ;
+    i2cScan(sda, scl, hz); return;
+  }
+
   // ---- проверка сторожа: виснем нарочно, через WDT_TIMEOUT_S плата должна перезагрузиться ----
   if (!strcmp(type, "wdt_test")) {
     Serial.println(F("{\"status\":\"wdt_test\",\"msg\":\"hanging on purpose\"}"));
     Serial.flush();
     for (;;) { }
+  }
+
+  /*
+   * Опорная точка драйверов (0x9A). set=true запоминает текущее положение валов
+   * как ноль и включает автовозврат при подаче питания: после передёргивания
+   * драйверов плечи сами вернутся сюда, и позу не придётся искать заново.
+   * mode 2 — кратчайшим путём, предел возврата 359° вала (~112° плеча).
+   */
+  if (!strcmp(type, "home_ref")) {
+    if (isMoving || settling || qCount > 0) { emitError("BUSY", id); return; }
+    uint8_t mode = doc["mode"] | 2;
+    uint8_t speed = doc["speed"] | 1;
+    uint8_t dir = doc["dir"] | 0;
+    bool set = doc["set"] | true;
+    if (mode > 2 || speed > 4 || dir > 1) { emitError("BAD_ARG", id); return; }
+    for (uint8_t a = 1; a <= 3; a++) { sendMksZeroMode(a, mode, set ? 1 : 0, speed, dir); delay(BUS_GAP_MS + 8); }
+    Serial.print(F("{\"status\":\"home_ref\",\"mode\":")); Serial.print(mode);
+    Serial.print(F(",\"set\":")); Serial.print(set ? F("true") : F("false"));
+    Serial.print(F(",\"speed\":")); Serial.print(speed);
+    Serial.print(F(",\"dir\":")); Serial.print(dir);
+    Serial.println(F("}"));
+    return;
+  }
+
+  // Внутреннее дробление шага (MPlyer) — тише и плавнее на малых скоростях
+  if (!strcmp(type, "mplyer")) {
+    bool on = doc["on"] | true;
+    for (uint8_t a = 1; a <= 3; a++) { sendMksMplyer(a, on); delay(BUS_GAP_MS + 6); }
+    Serial.print(F("{\"status\":\"mplyer\",\"on\":"));
+    Serial.println(on ? F("true}") : F("false}"));
+    return;
+  }
+
+  // Собственная защита драйвера от заклинивания: сработав, отпускает вал
+  if (!strcmp(type, "drv_protect")) {
+    bool on = doc["on"] | false;
+    for (uint8_t a = 1; a <= 3; a++) { sendMksProtect(a, on); delay(BUS_GAP_MS + 6); }
+    Serial.print(F("{\"status\":\"drv_protect\",\"on\":"));
+    Serial.println(on ? F("true}") : F("false}"));
+    return;
   }
 
   if (!strcmp(type, "release")) {          // снять защиту от заклинивания (0x3D)
@@ -1928,7 +2836,9 @@ void processJsonCommand(const char* json) {
   }
 
   if (!strcmp(type, "stop") || !strcmp(type, "softstop")) { hardStop(); return; }
-  if (stallActive && strcmp(type, "info") && strcmp(type, "status") && strcmp(type, "drv")) {
+  if (stallActive && strcmp(type, "info") && strcmp(type, "status") && strcmp(type, "drv") && strcmp(type, "tof") && strcmp(type, "tof_diag") && strcmp(type, "tof_reinit") && strcmp(type, "tof_zero") && strcmp(type, "tof_cal")
+      && strcmp(type, "imu") && strcmp(type, "imu_zero") && strcmp(type, "imu_reinit") && strcmp(type, "sag")
+      && strcmp(type, "imu_flip")) {
     emitError("BUSY_STALL", doc["id"] | -1);          // идёт отвод после упора — подожди stall_done
     return;
   }
@@ -1975,6 +2885,26 @@ void processJsonCommand(const char* json) {
       float d = doc["desync"].as<float>();
       if (d >= 5.0 && d <= 5000.0) desyncPulses = d;
     }
+    if (!doc["tof_off"].isNull()) {               // поправка монтажа дальномера, мм
+      float o = doc["tof_off"].as<float>();
+      if (o >= -500.0 && o <= 500.0) tofOffMm = o;
+    }
+    if (!doc["floor"].isNull()) {                 // просвет под платформой, мм; 0 = защита выключена
+      float f = doc["floor"].as<float>();
+      if (f >= 0.0 && f <= 1000.0) { floorMm = f; floorHits = 0; }
+    }
+    if (!doc["tof_check"].isNull()) {             // допуск сверки позы с дальномером, мм; 0 = выкл
+      float t = doc["tof_check"].as<float>();
+      if (t >= 0.0 && t <= 300.0) { tofCheckTol = t; tofMismatch = 0; }
+    }
+    if (!doc["vac_low"].isNull()) {               // полярность реле присоски
+      vacActiveLow = doc["vac_low"].as<bool>();
+      setVacuum(vacuumOn);                        // сразу применить к выходу
+    }
+    if (!doc["ceil"].isNull()) {                  // потолок по просвету, мм; 0 = без потолка
+      float c = doc["ceil"].as<float>();
+      if (c >= 0.0 && c <= 2000.0) { ceilMm = c; ceilHits = 0; }
+    }
     if (!doc["bump"].isNull()) {
       int b = doc["bump"].as<int>();
       bool busy = (b == RS485_RX_PIN || b == RS485_TX_PIN || b == RS485_RTS_PIN || (b >= 6 && b <= 11) || b == 1 || b == 3
@@ -1988,6 +2918,8 @@ void processJsonCommand(const char* json) {
     Serial.print(F(",\"feed\":")); Serial.print(feedMmS, 1);
     Serial.print(F(",\"ramp\":")); Serial.print(rampMs);
     Serial.print(F(",\"autofix\":")); Serial.print(autoFix ? F("true") : F("false"));
+    Serial.print(F(",\"floor\":")); Serial.print(floorMm, 0);
+    Serial.print(F(",\"ceil\":")); Serial.print(ceilMm, 0);
     Serial.print(F(",\"gear\":")); Serial.print(gearRatio, 2);
     Serial.print(F(",\"steps_per_deg\":")); Serial.print(stepsPerDegree(), 2);
     Serial.print(F(",\"verify\":")); Serial.print(verifyAfterMove ? F("true") : F("false"));
@@ -2024,6 +2956,10 @@ void processJsonCommand(const char* json) {
     queueClear();
     curPos.x = x; curPos.y = y; curPos.z = z;
     tarPos = curPos;
+    positionSynced = true;
+    floorRef = (tofPresent && tofMm > 0) ? (float)tofMm + (z - sagAt(x, y)) : 0.0;
+    tofMismatch = 0;
+    savePose(true);
     positionSynced = true;
     for (int i = 0; i < 3; i++) restEnc[i] = 0;     // счётчики только что обнулены — покой = ноль
     restEncValid = true;

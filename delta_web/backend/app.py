@@ -110,7 +110,9 @@ class RobotApp:
         self.follow = False
         self._bg_stop = threading.Event()
         self._pick_thread = threading.Thread(target=self._pick_ticker, daemon=True, name="pick-ticker")
+        self._sensor_thread = threading.Thread(target=self._sensor_loop, daemon=True, name="sensors")
         self._pick_thread.start()
+        self._sensor_thread.start()
         self._follow_thread = threading.Thread(target=self._follow_loop, daemon=True)
         self._follow_thread.start()
         # авто-принятие позы: плечи сдвинули рукой при отпущенных моторах
@@ -156,7 +158,12 @@ class RobotApp:
             self.errors.append(rec)
         self.emit("line", rec)
 
+    # опрос датчиков идёт дважды в секунду — в журнале это был бы сплошной шум
+    _SENSOR_NOISE = ('{"type":"imu"}', '{"type":"tof"}', '"status":"imu"', '"status":"tof",')
+
     def _on_line(self, direction: str, text: str) -> None:
+        if any(part in text for part in self._SENSOR_NOISE):
+            return
         self._log({"TX": "tx", "RX": "rx"}.get(direction, "ap"), text)
 
     def _on_msg(self, msg: dict) -> None:
@@ -170,6 +177,17 @@ class RobotApp:
             elif msg["error"] == "BAD_LIMITS":
                 self.toast("Плата не приняла границы: X/Y 1…1500, каждая Z-граница 50…2500, угол мин < макс", "crit")
         ev = msg.get("event")
+        if msg.get("status") == "ready" and msg.get("synced"):
+            why = {"pulses": "счётчики драйверов совпали",
+                   "enc_abs": "по абсолютному магнитному энкодеру (драйверы перезапускались)"}.get(
+                       str(msg.get("restored")), str(msg.get("restored")))
+            self._log("ap", f"Поза восстановлена после перезагрузки: {msg.get('x')} · {msg.get('y')} · {msg.get('z')} — {why}")
+            self.toast(f"Поза восстановлена: {msg.get('x')} · {msg.get('y')} · {msg.get('z')}", "ok")
+        elif msg.get("status") == "ready" and msg.get("restored") not in (None, "", "no_saved"):
+            why = {"pulses": "счётчики драйверов разошлись", "moved": "плечи сдвинулись",
+                   "tof": "просвет под платформой не совпал", "no_drv": "драйверы молчат",
+                   "unreachable": "сохранённая точка вне зоны"}.get(str(msg.get("restored")), str(msg.get("restored")))
+            self._log("wa", f"Поза после перезагрузки не восстановлена: {why} — нужен SetPos")
         if msg.get("status") == "ready":
             if time.time() - getattr(self.link, "connected_at", 0.0) < 6.0:
                 self._log("ap", f"Плата загрузилась после открытия порта (сброс: {msg.get('reset', '?')})")
@@ -187,6 +205,37 @@ class RobotApp:
             self._log("wa", f"Рассинхрон: {st.last_stall}")
             self.toast("Валы сдвинулись в покое (рукой или перезагрузка драйверов) — плата сбросила синхронизацию, нужен SetPos", "warn")
             self._abort_automation("рассинхрон")
+        elif ev == "floor":
+            st = self.link.state
+            if msg.get("why") == "block":
+                self._log("wa", f"Защита по просвету: {st.last_floor}")
+                self.toast(f"Ход вниз отклонён: {st.last_floor}", "warn")
+            else:
+                self._log("er", f"ЗАЩИТА ПО ПРОСВЕТУ: {st.last_floor}. Плата остановила ход и отводит плечи вверх")
+                self.toast(f"Мало места под платформой ({msg.get('mm', '?')} мм) — стоп и отвод вверх, нужен SetPos", "crit")
+                self._abort_automation("просвет под платформой")
+        elif ev == "ceil":
+            st = self.link.state
+            if msg.get("why") == "block":
+                self._log("wa", f"Потолок: {st.last_floor}")
+                self.toast(f"Подъём отклонён: {st.last_floor}", "warn")
+            else:
+                self._log("er", f"ПОТОЛОК: {st.last_floor}. Плата остановила подъём")
+                self.toast(f"Платформа дошла до потолка ({msg.get('mm', '?')} мм) — стоп, нужен SetPos", "crit")
+                self._abort_automation("потолок по просвету")
+        elif ev == "tof_desync":
+            self._log("er", f"Поза разошлась с дальномером: ждали просвет {msg.get('expect')} мм, датчик показывает {msg.get('mm')} — синхронизация сброшена")
+            self.toast(f"Платформа уехала мимо ведома платы: просвет {msg.get('mm')} вместо {msg.get('expect')} мм — нужен SetPos", "crit")
+            self._abort_automation("просвет разошёлся с позой")
+        elif ev == "tof_lost":
+            self._log("wa", "Дальномер пропал с шины — защита по просвету неактивна, пока он не вернётся")
+            self.toast("Дальномер отвалился: защита по просвету не работает", "warn")
+        elif ev == "tof_back":
+            self._log("ap", "Дальномер вернулся на шину")
+        elif ev == "imu_lost":
+            self._log("wa", "Акселерометр пропал с шины")
+        elif ev == "imu_back":
+            self._log("ap", "Акселерометр вернулся на шину")
         elif ev == "stall_done":
             ang = msg.get("ang")
             self._log("ap", f"Отвод после упора закончен; плечи по энкодерам: {ang}")
@@ -845,6 +894,9 @@ class RobotApp:
             self._emit_state()
             if ok:
                 self.link.status()     # плата скажет, есть ли у неё SetPos, поза и очередь
+                self.link.info()       # пределы, редуктор, состояние защит
+                self.link.request_sag()  # карта просадки нужна пульту: без неё «факт» по
+                                         # энкодерам разойдётся с координатами платы
             if ok and not self.link.simulated:
                 time.sleep(3.0)
                 if self.link.connected and self.link.rx_count == 0:
@@ -936,10 +988,22 @@ class RobotApp:
         return {}
 
     def cmd_adopt(self, a: dict) -> dict:
-        """Принять факт с энкодеров как позицию — после ручного сдвига или срыва."""
+        """Принять факт с энкодеров как позицию — после ручного сдвига, упора или срыва.
+
+        Синхронизация для этого не нужна: углы плеч плата знает по энкодерам всегда,
+        и именно это спасает после упора, когда «SetPos здесь» принял бы цифры из полей.
+        """
         self._require_connected()
-        if self.link.state.moving:
+        st = self.link.state
+        if st.moving or st.queue:
             raise CommandError("Робот едет — дождись остановки")
+        if a.get("fresh", True):
+            before = st.actual_angles
+            self.link.verify()                    # свежий замер энкодеров
+            for _ in range(25):
+                time.sleep(0.08)
+                if st.actual_angles and st.actual_angles != before:
+                    break
         return self._adopt_pose("По кнопке")
 
     def cmd_raw(self, a: dict) -> dict:
@@ -1020,19 +1084,132 @@ class RobotApp:
         return self._motion_cancel.is_set()
 
     def cmd_guard(self, a: dict) -> dict:
-        """Сторож упора в прошивке 3.5."""
+        """Сторож упора (3.5) и просвет под платформой по дальномеру (3.6)."""
         self._require_connected()
         g = self._num(a, "guard") if a.get("guard") not in (None, "") else None
         r = self._num(a, "retract") if a.get("retract") not in (None, "") else None
         d = self._num(a, "desync") if a.get("desync") not in (None, "") else None
         b = int(self._num(a, "bump")) if a.get("bump") not in (None, "") else None
+        f = self._num(a, "floor") if a.get("floor") not in (None, "") else None
+        c = self._num(a, "ceil") if a.get("ceil") not in (None, "") else None
         if g is not None and not (0 <= g <= 90):
             raise CommandError("Порог сторожа: 0 (выкл) … 90°")
         if r is not None and not (0.5 <= r <= 20):
             raise CommandError("Отвод: 0.5 … 20°")
         if d is not None and not (5 <= d <= 5000):
             raise CommandError("Рассинхрон: 5 … 5000 имп")
-        self.link.set_guard(g, r, d, b, save=bool(a.get("save")))
+        if f is not None and not (0 <= f <= 1000):
+            raise CommandError("Просвет под платформой: 0 (выкл) … 1000 мм")
+        if c is not None and not (0 <= c <= 2000):
+            raise CommandError("Потолок по просвету: 0 (выкл) … 2000 мм")
+        if f is not None and c is not None and c and f >= c:
+            raise CommandError("Нижний предел должен быть меньше потолка")
+        self.link.set_guard(g, r, d, b, f, c, save=bool(a.get("save")))
+        return {}
+
+    def cmd_tof_zero(self, a: dict) -> dict:
+        """Привязка дальномера: под платформой сейчас ровно столько миллиметров."""
+        self._require_connected()
+        if not self.link.state.tof_ok:
+            raise CommandError("Дальномер не отвечает")
+        if a.get("reset"):                       # убрать поправку монтажа совсем
+            self.link.set_guard(tof_off_mm=0.0, save=True)
+            return {}
+        mm = self._num(a, "mm") if a.get("mm") not in (None, "") else 0.0
+        if not (0 <= mm <= 1000):
+            raise CommandError("Зазор при привязке: 0 … 1000 мм")
+        if self.link.state.tof_raw_mm <= 0:
+            raise CommandError("Дальномер не видит цели — привязывать не от чего")
+        self.link.tof_zero(mm)
+        return {}
+
+    def cmd_sag(self, a: dict) -> dict:
+        """Карта просадки по X/Y: загрузка сетки 5×5, включение, запрос текущей."""
+        self._require_connected()
+        grid = a.get("grid")
+        if grid is not None:
+            if not isinstance(grid, list) or len(grid) != 49:
+                raise CommandError("Карта просадки: нужна сетка 7×7 = 49 значений")
+            try:
+                grid = [float(v) for v in grid]
+            except (TypeError, ValueError):
+                raise CommandError("Карта просадки: значения должны быть числами")
+            if any(abs(v) > 200 for v in grid):
+                raise CommandError("Карта просадки: поправка вне ±200 мм")
+        span = self._num(a, "span") if a.get("span") not in (None, "") else None
+        if span is not None and not (20 <= span <= 1000):
+            raise CommandError("Полусторона карты: 20 … 1000 мм")
+        on = bool(a["on"]) if "on" in a else None
+        if grid is None and span is None and on is None:
+            self.link.request_sag()
+            return {}
+        self.link.set_sag(grid, span, on, save=bool(a.get("save")))
+        return {}
+
+    def cmd_fix(self, a: dict) -> dict:
+        """Подогнать позицию по энкодерам один раз."""
+        self._require_synced()
+        self._require_free()
+        return {"id": self.link.fix_now()}
+
+    def cmd_imu_reinit(self, a: dict) -> dict:
+        """Переподнять акселерометр: после сбоев шины у него слетают настройки диапазона."""
+        self._require_connected()
+        self.link.send({"type": "imu_reinit"}, with_id=False)
+        return {}
+
+    def cmd_home_ref(self, a: dict) -> dict:
+        """Опорная точка драйверов: сюда плечи вернутся сами при подаче питания."""
+        self._require_connected()
+        self._require_free()
+        st = self.link.state
+        if st.moving or st.queue:
+            raise CommandError("Робот едет — дождись остановки")
+        mode = int(self._num(a, "mode", 2))
+        speed = int(self._num(a, "speed", 1))
+        if mode not in (0, 1, 2) or not (0 <= speed <= 4):
+            raise CommandError("Режим: 0 выкл, 1 по направлению, 2 кратчайшим; скорость 0…4")
+        self.link.home_ref(bool(a.get("set", True)), mode, speed, int(self._num(a, "dir", 0)))
+        where = f"{st.x:.0f} · {st.y:.0f} · {st.z:.0f}" if st.synced else "текущая поза"
+        self._log("ap", f"Опорная точка драйверов записана: {where}")
+        self.toast(f"Опорная точка записана: {where} — сюда плечи вернутся при включении", "ok")
+        return {}
+
+    def cmd_mplyer(self, a: dict) -> dict:
+        """Внутреннее дробление шага драйверов."""
+        self._require_connected()
+        self.link.set_mplyer(bool(a.get("on", True)))
+        return {}
+
+    def cmd_tof_check(self, a: dict) -> dict:
+        """Сверка позы с дальномером: допуск в мм, 0 — выключить."""
+        self._require_connected()
+        tol = self._num(a, "tol", 35)
+        if not (0 <= tol <= 300):
+            raise CommandError("Допуск сверки: 0 (выкл) … 300 мм")
+        self.link.set_tof_check(tol, save=bool(a.get("save")))
+        return {}
+
+    def cmd_vac_polarity(self, a: dict) -> dict:
+        """Реле присоски: включается высоким или низким уровнем."""
+        self._require_connected()
+        low = bool(a.get("low"))
+        self.link.set_vacuum_polarity(low)
+        self._log("ap", f"Реле присоски: включение {'низким' if low else 'высоким'} уровнем")
+        return {}
+
+    def cmd_tof_reinit(self, a: dict) -> dict:
+        """Переподнять дальномер."""
+        self._require_connected()
+        self.link.send({"type": "tof_reinit"}, with_id=False)
+        return {}
+
+    def cmd_imu_zero(self, a: dict) -> dict:
+        """Принять текущий наклон платформы за ноль."""
+        self._require_connected()
+        if not self.link.state.imu_ok:
+            raise CommandError("Акселерометр не отвечает")
+        self.link.imu_zero()
         return {}
 
     def cmd_set_verify(self, a: dict) -> dict:
@@ -1755,6 +1932,17 @@ class RobotApp:
         while not self._bg_stop.wait(FOLLOW_PERIOD):
             if self.follow and self.link.connected and not self.link.state.moving:
                 self.link.request_drivers()
+
+    def _sensor_loop(self) -> None:
+        """Дальномер и акселерометр: дважды в секунду, пока плата на связи."""
+        while not self._bg_stop.wait(0.5):
+            if not self.link.connected or self.link.simulated:
+                continue
+            try:
+                self.link.request_imu()
+                self.link.request_tof()
+            except Exception:
+                pass
 
     def _pick_ticker(self) -> None:
         """Активный цикл захвата обслуживается всегда — не только в авто-режиме и не только по кадрам."""

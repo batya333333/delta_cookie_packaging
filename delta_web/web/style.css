@@ -251,3 +251,10 @@ kbd{font-family:"IBM Plex Mono",monospace;font-size:11px;background:var(--sunk);
 .hand img{max-width:100%;width:100%;max-height:420px;object-fit:contain;border-radius:6px;background:#0b0d16;border:1px solid var(--line, #2a2f3d)}
 .hand img[hidden]{display:none}
 
+
+/* Датчики платформы: три крупных значения в ряд */
+.sensors{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:2px 0 8px}
+.sensor{display:flex;flex-direction:column;gap:4px;padding:10px 12px;border-radius:10px;background:var(--sunk);border:1px solid var(--line)}
+.sensor-k{font-size:11.5px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
+.sensor-v{font-size:22px;font-weight:600;line-height:1.1;font-variant-numeric:tabular-nums}
+.sensor .state{align-self:flex-start}

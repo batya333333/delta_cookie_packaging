@@ -47,6 +47,30 @@ function toast(text, kind = '') {
 }
 const debounce = (fn, ms) => { let h; return (...a) => { clearTimeout(h); h = setTimeout(() => fn(...a), ms); }; };
 
+// Список портов в шапке. Функция вызывалась при первом снимке, но её не было —
+// из-за этого падала вся первичная отрисовка.
+function renderPorts() {
+  const sel = $('portSel');
+  if (!sel) return;
+  const cur = sel.value;
+  sel.innerHTML = '';
+  if (!PORTS.length) {
+    const o = document.createElement('option');
+    o.value = ''; o.textContent = 'портов не найдено';
+    sel.appendChild(o);
+    return;
+  }
+  for (const p of PORTS) {
+    const o = document.createElement('option');
+    o.value = p.device;
+    o.textContent = (p.board ? '● ' : '') + p.device + (p.desc ? ` · ${p.desc}` : '');
+    if (p.system) o.textContent += ' (системный)';
+    sel.appendChild(o);
+  }
+  const pick = PORTS.find(p => p.device === (ST.port || cur)) || PORTS.find(p => p.board) || PORTS[0];
+  if (pick) sel.value = pick.device;
+}
+
 function connectEvents() {
   const es = new EventSource('/events');
   es.addEventListener('snapshot', e => applySnapshot(JSON.parse(e.data)));
@@ -115,15 +139,56 @@ function renderState() {
   // захват
   $('vacBtn').textContent = st.vacuum ? 'Вакуум вкл' : 'Вакуум выкл'; $('vacBtn').style.background = st.vacuum ? 'var(--accent-soft)' : '';
   $('gripBtn').textContent = gripClosed ? 'Разжать' : 'Сжать';
+  if (!$('vacLowChk').matches(':focus')) $('vacLowChk').checked = !!st.vac_active_low;
   // контроль по энкодерам
+  if (!$('feedCtl').matches(':focus')) $('feedCtl').value = st.feed;
+  if (!$('rampCtl').matches(':focus')) $('rampCtl').value = st.ramp;
+  $('fixBtn').disabled = !(conn && st.synced && !st.moving && st.queue === 0);
   $('verifyChk').checked = !!st.verify_on; $('fixChk').checked = !!st.autofix; $('tolHint').textContent = st.err_limit_pulses;
   if (!$('guardIn').matches(':focus')) $('guardIn').value = st.guard_deg; if (!$('retractIn').matches(':focus')) $('retractIn').value = st.retract_deg;
   if (!$('desyncIn').matches(':focus')) $('desyncIn').value = st.desync_pulses; if (!$('bumpIn').matches(':focus')) $('bumpIn').value = st.bump_pin;
+  if (!$('floorIn').matches(':focus')) $('floorIn').value = st.floor_mm;
+  if (!$('ceilIn').matches(':focus')) $('ceilIn').value = st.ceil_mm;
+  // датчики платформы: дальномер, наклон, тряска — одним блоком
+  const floorOn = st.floor_mm > 0, ceilOn = st.ceil_mm > 0, tofMm = st.tof_mm ?? -1;
+  const tofEl = $('tofState'), imuEl = $('imuState');
+  const high = ceilOn && tofMm > st.ceil_mm, low = floorOn && tofMm >= 0 && tofMm < st.floor_mm;
+  $('tofBig').textContent = !conn || !st.tof_ok ? '—' : tofMm < 0 ? 'далеко' : `${tofMm} мм`;
+  if (!conn) { tofEl.className = 'state mute'; tofEl.textContent = 'нет связи'; }
+  else if (!st.tof_ok) { tofEl.className = 'state ' + (floorOn || ceilOn ? 'warn' : 'mute'); tofEl.textContent = floorOn || ceilOn ? 'не отвечает · защита не работает' : 'не подключён'; }
+  else if (tofMm < 0) { tofEl.className = 'state mute'; tofEl.textContent = 'цель вне диапазона'; }
+  else { tofEl.className = 'state ' + (low || high ? 'crit' : tofMm < st.floor_mm * 1.3 || (ceilOn && tofMm > st.ceil_mm * 0.9) ? 'warn' : 'ok');
+         tofEl.textContent = low ? `ниже предела ${st.floor_mm}` : high ? `выше потолка ${st.ceil_mm}` : `зона ${st.floor_mm}…${ceilOn ? st.ceil_mm : '∞'}`
+                             + (st.tof_off_mm ? ` · замер ${st.tof_raw_mm}` : ''); }
+  const tilt = st.tilt_deg ?? -1, vib = st.imu_vib ?? 0;
+  $('tiltBig').textContent = !conn || !st.imu_ok ? '—' : `${tilt.toFixed(1)}°`;
+  $('vibBig').textContent = !conn || !st.imu_ok ? '—' : `${vib.toFixed(3)} g`;
+  $('vibHint').textContent = !st.imu_ok ? 'нет данных' : vib > 0.015 ? 'платформа движется' : 'покой';
+  if (!conn) { imuEl.className = 'state mute'; imuEl.textContent = 'нет связи'; }
+  else if (!st.imu_ok) { imuEl.className = 'state mute'; imuEl.textContent = 'не подключён'; }
+  else { imuEl.className = 'state ' + (tilt > 5 ? 'crit' : tilt > 2 ? 'warn' : 'ok'); imuEl.textContent = tilt > 2 ? 'перекос' : 'ровно'; }
+  const sensOk = st.tof_ok && st.imu_ok;
+  $('sensBadge').className = 'state ' + (!conn ? 'mute' : sensOk ? 'ok' : st.tof_ok || st.imu_ok ? 'warn' : 'crit');
+  $('sensBadge').textContent = !conn ? '—' : sensOk ? 'оба на связи' : st.tof_ok ? 'нет акселерометра' : st.imu_ok ? 'нет дальномера' : 'оба молчат';
+  $('imuZeroBtn').disabled = !(conn && st.imu_ok);
+  // карта просадки
+  $('sagState').className = 'state ' + (!conn ? 'mute' : st.sag_on ? 'ok' : 'warn');
+  $('sagState').textContent = !conn ? '—' : st.sag_on ? `включена · ±${st.sag_span} мм` : 'выключена';
+  $('sagBtn').textContent = st.sag_on ? 'Выключить' : 'Включить';
+  $('sagBtn').disabled = !conn;
   const fw35 = /^3\.[5-9]|^[4-9]/.test(st.firmware || '');
   $('guardState').className = 'state ' + (!fw35 ? 'mute' : st.guard_deg > 0 ? 'ok' : 'warn');
   $('guardState').textContent = !fw35 ? 'нужна прошивка 3.5' : st.guard_deg > 0 ? `сторож ${st.guard_deg}° · упоров ${st.stalls || 0}` + (st.shaft_max_deg ? ` · последний ход ${st.shaft_max_deg}°` : '') : 'сторож выключен';
   $('vT').textContent = conn ? fmtPos(st.x, st.y, st.z) : '—';
-  $('adoptBtn').disabled = !(conn && st.synced && st.actual_xyz && !st.moving);
+  // после упора синхронизации нет — именно тогда кнопка и нужна, поэтому st.synced не требуем
+  const canAdopt = conn && !st.moving && !st.queue;
+  $('adoptBtn').disabled = !canAdopt;
+  if ($('adoptBanner')) {
+    $('adoptBanner').disabled = !canAdopt;
+    $('adoptBanner').title = st.actual_xyz
+      ? `по энкодерам сейчас ${st.actual_xyz.map(v => v.toFixed(0)).join(' · ')}`
+      : 'плата прочитает углы плеч и объявит эту точку текущей';
+  }
   if (st.actual_xyz && st.synced) {
     const dev = st.pos_error_mm ?? 0, bad = (st.enc_err_pulses || []).some(e => Math.abs(e) > st.err_limit_pulses);
     // сдвиг в покое (энкодеры из опроса, а не после движения) — это рука, не промах привода
@@ -395,7 +460,15 @@ const A = {
   async wsReset() { await api('limits_reset'); toast('Заводские значения, память платы стёрта', 'warn'); },
   async gearApply() { await api('gear', {value: $('gearIn').value, save: true}); toast('Редуктор записан · нужен SetPos', 'ok'); },
   async currentApply() { await api('current', {ma: $('ma').value, hold: $('hold').value, save: true}); },
-  async guardApply() { await api('guard', {guard: $('guardIn').value, retract: $('retractIn').value, desync: $('desyncIn').value, bump: $('bumpIn').value, save: true}); toast(`Сторож: порог ${$('guardIn').value}°, отвод ${$('retractIn').value}°, рассинхрон ${$('desyncIn').value} имп · сохранено`, 'ok'); },
+  async guardApply() { await api('guard', {guard: $('guardIn').value, retract: $('retractIn').value, desync: $('desyncIn').value, bump: $('bumpIn').value, floor: $('floorIn').value, ceil: $('ceilIn').value, save: true}); toast(`Сторож: порог ${$('guardIn').value}°, отвод ${$('retractIn').value}°, рассинхрон ${$('desyncIn').value} имп, зона просвета ${$('floorIn').value}…${$('ceilIn').value} мм · сохранено`, 'ok'); },
+  async vacPolarity() { await api('vac_polarity', {low: $('vacLowChk').checked}); toast($('vacLowChk').checked ? 'Реле включается низким уровнем' : 'Реле включается высоким уровнем', 'ok'); },
+  async sagToggle() { const on = !ST.sag_on; await api('sag', {on, save: true}); toast(on ? 'Карта просадки включена' : 'Карта просадки выключена', 'ok'); },
+  async sensorsReinit() { await api('imu_reinit', {}); await api('tof_reinit', {}); toast('Датчики переподняты', 'ok'); },
+  async imuZero() { await api('imu_zero', {}); toast('Текущий наклон платформы принят за ноль', 'ok'); },
+  async tofZero() { const mm = $('tofNowIn').value; await api('tof_zero', {mm}); toast(`Просвет привязан: сейчас под платформой ${mm} мм`, 'ok'); },
+  async speedCtl(feed, ramp) { $('feedCtl').value = feed; $('rampCtl').value = ramp; await A.speedCtlApply(); },
+  async speedCtlApply() { await api('speed', {feed: $('feedCtl').value, ramp: $('rampCtl').value, save: true}); toast(`Ход: ${$('feedCtl').value} мм/с, разгон ${$('rampCtl').value} мс · сохранено`, 'ok'); },
+  async fixNow() { await api('fix', {}); toast('Подгон по энкодерам запущен', 'ok'); },
   async speedPreset(feed, ramp) { $('feedIn').value = feed; $('rampIn').value = ramp; await A.speedApply(); },
   async speedApply() { await api('speed', {feed: $('feedIn').value, value: $('speedIn').value, ramp: $('rampIn').value, save: true}); toast(`Скорость ${$('feedIn').value} мм/с, разгон ${$('rampIn').value} мс, потолок ${$('speedIn').value} об/мин · сохранено`, 'ok'); },
   async tolApply() { await api('set_verify', {on: $('verifyChk').checked, err_limit: $('tolRange').value}); toast('Допуск применён', 'ok'); },
@@ -432,6 +505,7 @@ document.addEventListener('change', e => {
   if (e.target === $('hdDet') || e.target === $('hdModel')) A.handDetector();
   if (e.target === $('hdAction') && $('hdAutoChk').checked) A.handAuto(true);
   if (e.target === $('ccMirror')) api('cam_cal_mirror', {on: e.target.checked}).catch(() => {});
+  if (e.target === $('vacLowChk')) A.vacPolarity().catch(() => {});
 });
 $('nav').addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; document.querySelectorAll('#nav button').forEach(x => x.removeAttribute('aria-current')); b.setAttribute('aria-current', 'page'); document.querySelectorAll('.screen').forEach(s => s.classList.toggle('on', s.id === 's-' + b.dataset.s)); });
 document.addEventListener('keydown', e => {
