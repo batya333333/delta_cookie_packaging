@@ -14,8 +14,14 @@ run.py — запуск веб-пульта дельта-робота.
 from __future__ import annotations
 
 import argparse
+import os
 import signal
 import sys
+
+# numpy (OpenBLAS) на каждое крошечное умножение матриц будит пул потоков, и те потом
+# крутятся вхолостую: трекер двух камер (фильтр Калмана) так съедал 5–6 ядер. Наши
+# матрицы — 2×2…8×8, одного потока хватает. Ставить до первого импорта numpy.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 import threading
 import time
 import webbrowser

@@ -18,12 +18,13 @@ main() скрипта camera_to_arduino.py и была доступна толь
 
 from __future__ import annotations
 
+import threading
 import time
 from collections import defaultdict, deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import cv2
 import numpy as np
@@ -63,6 +64,13 @@ class VisionConfig:
     device: str = "auto"                # auto | cpu | mps | cuda | mlx
     demo_mode: bool = False             # синтетический кадр без камеры и YOLO
     show_tracker_panel: bool = True
+    name: str = ""                      # роль камеры в пульте: A, B…
+    iou: float = 0.7                    # NMS: сверху печенья не перекрываются — 0.5 убирает двойные боксы
+    tracker: str = "botsort.yaml"       # у неподвижной камеры — bytetrack.yaml: без оптического потока по кадру, вдвое быстрее
+    threaded: bool = False              # кадры читает свой поток: в детекцию идёт самый свежий кадр
+    preview_width: int = 0              # ширина кадра для пульта (0 — как у камеры)
+    draw_hud: bool = True               # табло FPS/TOTAL на кадре (в пульте с двумя камерами — подпись HTML)
+    demo_source: Optional[Callable] = None   # демо: (w, h) → (кадр, [(id, x1, y1, x2, y2, conf)])
 
 
 @dataclass
@@ -72,15 +80,22 @@ class Detection:
     x_px: int
     y_px: int
     bbox: tuple[int, int, int, int]
-    x_mm: float                 # мм робота (после привязки камеры)
-    y_mm: float
-    x_raw: float = 0.0          # мм камеры (до привязки) — для самой привязки
+    x_mm: Optional[float]       # мм робота (после привязки камеры); None — камера не привязана
+    y_mm: Optional[float]
+    x_raw: float = 0.0          # мм камеры (до привязки) или пиксель — для самой привязки
     y_raw: float = 0.0
     vx: float = 0.0
     vy: float = 0.0
     speed: float = 0.0
     conf: float = 0.0
     color: tuple[int, int, int] = (0, 220, 255)
+    # несколько камер: общий ID печенья, откуда наблюдение, насколько камеры согласны
+    gid: Optional[int] = None
+    cam: str = ""
+    t: float = 0.0              # время кадра, с
+    edge: bool = False          # бокс упёрся в край кадра
+    cams: dict = field(default_factory=dict)
+    spread: float = 0.0
 
 
 @dataclass
@@ -92,6 +107,7 @@ class HudInfo:
     mode_text: str = "MOVE-ONLY (test)"
     device_text: str = ""          # подставляется движком: где считается сеть
     inference_ms: float = 0.0      # сколько заняла детекция
+    cam_text: str = ""             # подпись камеры (A, B…)
 
 
 @dataclass
@@ -104,6 +120,7 @@ class VisionFrame:
     inference_ms: float = 0.0              # время работы сети на этом кадре
     device_label: str = ""                 # на чём считали
     raw: Optional[np.ndarray] = None       # кадр камеры без разметки (для внешней обработки)
+    t_capture: float = 0.0                 # когда камера сняла кадр, с (time.time)
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -220,11 +237,12 @@ def draw_panel(img, x, y, w, h, alpha=0.62, border=None):
 def draw_detection_label(img, det: Detection):
     x1, y1, x2, y2 = det.bbox
     fh = img.shape[0]
-    cv2.putText(img, f"ID:{det.id}", (x1, max(y1 - 8, 14)),
+    cv2.putText(img, f"ID:{det.gid if det.gid is not None else det.id}", (x1, max(y1 - 8, 14)),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.55, det.color, 2, cv2.LINE_AA)
     base_y = y2 + 18 if y2 + 38 < fh - 30 else y1 - 38
-    cv2.putText(img, f"({det.x_mm:+.0f}, {det.y_mm:+.0f}) mm",
-                (x1, base_y), cv2.FONT_HERSHEY_SIMPLEX, 0.42,
+    text = (f"({det.x_mm:+.0f}, {det.y_mm:+.0f}) mm" if det.x_mm is not None and det.y_mm is not None
+            else "no map")
+    cv2.putText(img, text, (x1, base_y), cv2.FONT_HERSHEY_SIMPLEX, 0.42,
                 (200, 200, 200), 1, cv2.LINE_AA)
     if det.speed > 1:
         cv2.putText(img, f"v={det.speed:.0f} mm/s", (x1, base_y + 18),
@@ -253,7 +271,8 @@ def build_tracker_panel(dets: list[Detection], fh: int) -> np.ndarray:
                     cv2.FONT_HERSHEY_SIMPLEX, 0.48, d.color, 1, cv2.LINE_AA)
         cv2.putText(canvas, f"{d.conf:.0%}", (pw - 44, yo + 17),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.38, (100, 115, 140), 1, cv2.LINE_AA)
-        cv2.putText(canvas, f"x:{d.x_mm:+.0f}  y:{d.y_mm:+.0f}", (10, yo + 35),
+        xy = f"x:{d.x_mm:+.0f}  y:{d.y_mm:+.0f}" if d.x_mm is not None else "no map"
+        cv2.putText(canvas, xy, (10, yo + 35),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.38, (200, 210, 230), 1, cv2.LINE_AA)
         spd_c = (0, 160, 255) if d.speed > 20 else (160, 175, 195)
         cv2.putText(canvas, f"v:{d.speed:.0f} mm/s", (10, yo + 51),
@@ -299,13 +318,76 @@ def draw_hud(img, fps: float, total: int, in_frame: int, timestamp: str,
                 cv2.FONT_HERSHEY_SIMPLEX, 0.38, rc, 1, cv2.LINE_AA)
 
     draw_panel(img, 0, fh - 26, fw, 26, alpha=0.55)
-    cv2.putText(img, f"COOKIE CONVEYOR  |  YOLO  |  {hud.mode_text}",
+    cam = f"CAM {hud.cam_text}  |  " if hud.cam_text else ""
+    cv2.putText(img, f"{cam}COOKIE CONVEYOR  |  YOLO  |  {hud.mode_text}",
                 (10, fh - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (70, 95, 140), 1, cv2.LINE_AA)
 
 
 # ═══════════════════════════════════════════════════════════════════════
 # ДВИЖОК
 # ═══════════════════════════════════════════════════════════════════════
+
+class FrameGrabber:
+    """
+    Читает камеру в своём потоке и держит только последний кадр.
+
+    Без него детекция берёт кадр из буфера камеры, который мог пролежать там
+    десятки миллисекунд, а при двух камерах и одной сети — сотни: координаты
+    печенья на ленте отстают. Здесь в детекцию всегда идёт самый свежий кадр,
+    а время съёмки известно точно — по нему сводятся кадры двух камер.
+    """
+
+    def __init__(self, cap) -> None:
+        self.cap = cap
+        self._cond = threading.Condition()
+        self._frame = None
+        self._t = 0.0
+        self.seq = 0
+        self.fps = 0.0
+        self.failures = 0
+        self._stop = threading.Event()
+        self._th = threading.Thread(target=self._run, daemon=True, name="grab")
+        self._th.start()
+
+    def _run(self) -> None:
+        last = time.time()
+        while not self._stop.is_set():
+            ok, frame = self.cap.read()
+            now = time.time()
+            if not ok or frame is None:
+                self.failures += 1
+                if self.failures > 60:          # ~несколько секунд без кадров — камера отпала
+                    break
+                time.sleep(0.03)
+                continue
+            self.failures = 0
+            dt = now - last; last = now
+            if dt > 0:
+                self.fps = 0.9 * self.fps + 0.1 / dt if self.fps else 1.0 / dt
+            with self._cond:
+                self._frame, self._t = frame, now
+                self.seq += 1
+                self._cond.notify_all()
+        with self._cond:
+            self._cond.notify_all()
+
+    @property
+    def alive(self) -> bool:
+        return self._th.is_alive()
+
+    def latest(self, after_seq: int, timeout: float = 0.5):
+        """(кадр, время, номер) новее after_seq; None, если за timeout кадра не было."""
+        with self._cond:
+            if self.seq <= after_seq:
+                self._cond.wait(timeout)
+            if self._frame is None or self.seq <= after_seq:
+                return None
+            return self._frame, self._t, self.seq
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._th.join(timeout=1.5)
+
 
 _TRANSLIT = dict(zip("абвгдеёжзийклмнопрстуфхцчшщъыьэюяАБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ",
                      ["a","b","v","g","d","e","yo","zh","z","i","y","k","l","m","n","o","p","r","s","t","u","f","kh","ts","ch","sh","sch","","y","","e","yu","ya",
@@ -327,8 +409,14 @@ class VisionEngine:
         self.model = None
         self.model_path: Optional[str] = None
         self.cap: Optional[cv2.VideoCapture] = None
+        self.grabber: Optional[FrameGrabber] = None
+        self._grab_seq = 0
         # привязка камеры к роботу: [[a,b,tx],[c,d,ty]], по умолчанию — как есть
         self.robot_map: list[list[float]] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+        # прямая привязка «пиксель → мм робота» (наклонные камеры, см. multi_cam.PlaneMap):
+        # mapper(px, py) → (x, y) | None. Если задана, заменяет формулу с высотой камеры.
+        self.mapper: Optional[Callable[[float, float], Optional[tuple]]] = None
+        self.frame_size: tuple[int, int] = (self.cfg.frame_width, self.cfg.frame_height)
         self.cam_mtx = None
         self.dist = None
         self.tracker = Tracker()
@@ -384,10 +472,26 @@ class VisionEngine:
                 "Доступ к камере macOS даёт программе, из которой запущен сервер "
                 "(Terminal, Claude): Системные настройки → Конфиденциальность → Камера."
             )
+        # камера сама решает, какое разрешение дать: узнаём по первому кадру
+        frame = None
+        for _ in range(10):
+            ok, frame = cap.read()
+            if ok and frame is not None:
+                break
+        if frame is None:
+            cap.release()
+            raise RuntimeError(f"Камера index={self.cfg.camera_index} открылась, но не отдаёт кадры")
+        self.frame_size = (int(frame.shape[1]), int(frame.shape[0]))
         self.cap = cap
+        if self.cfg.threaded:
+            self.grabber = FrameGrabber(cap)
+            self._grab_seq = 0
         self._prev_time = time.time()
 
     def close(self) -> None:
+        if self.grabber is not None:
+            self.grabber.stop()
+            self.grabber = None
         if self.cap is not None:
             try:
                 self.cap.release()
@@ -450,6 +554,15 @@ class VisionEngine:
                 rx, ry = rx / w, ry / w
         return (round(rx, 1), round(ry, 1))
 
+    def locate(self, cx_px: float, cy_px: float) -> tuple[float, float, Optional[float], Optional[float]]:
+        """Центр бокса → (x_raw, y_raw, x_mm, y_mm): сырые координаты для привязки и мм робота."""
+        if self.mapper is not None:
+            xy = self.mapper(cx_px, cy_px)
+            return (round(cx_px, 1), round(cy_px, 1), xy[0] if xy else None, xy[1] if xy else None)
+        x_raw, y_raw = self.pixel_to_robot_mm(cx_px, cy_px)
+        x_mm, y_mm = self.cam_to_robot(x_raw, y_raw)
+        return x_raw, y_raw, x_mm, y_mm
+
     def pixel_to_robot_mm(self, cx_px: float, cy_px: float) -> tuple[float, float]:
         """
         Центр бокса в пикселях → координаты робота в мм.
@@ -469,17 +582,31 @@ class VisionEngine:
         return round(float(x_mm), 1), round(float(y_mm), 1)
 
     # -------------------------------------------------- кадр
-    def read(self, hud: Optional[HudInfo] = None) -> Optional[VisionFrame]:
-        """Читает кадр, детектит, рисует. None = кадр не получен."""
+    def read(self, hud: Optional[HudInfo] = None, render: bool = True) -> Optional[VisionFrame]:
+        """
+        Читает кадр, детектит, рисует. None = кадр не получен.
+        render=False — без отрисовки (image=None): кадр нарисует вызывающий через
+        render(), когда будут известны общие ID печений со всех камер.
+        """
         t_infer = 0.0
+        t_cap = time.time()
         if self.cfg.demo_mode:
             frame, raw_dets = self._demo_frame()
+            self.frame_size = (int(frame.shape[1]), int(frame.shape[0]))
         else:
             if self.cap is None:
                 return None
-            ok, frame = self.cap.read()
-            if not ok or frame is None:
-                return None
+            if self.grabber is not None:
+                got = self.grabber.latest(self._grab_seq, timeout=0.5)
+                if got is None:
+                    return None
+                frame, t_cap, self._grab_seq = got
+            else:
+                ok, frame = self.cap.read()
+                t_cap = time.time()
+                if not ok or frame is None:
+                    return None
+            self.frame_size = (int(frame.shape[1]), int(frame.shape[0]))
             t0 = time.perf_counter()
             raw_dets = self._detect(frame)
             t_infer = (time.perf_counter() - t0) * 1000.0
@@ -493,28 +620,37 @@ class VisionEngine:
 
         detections: list[Detection] = []
         active: list[int] = []
+        fw, fh = self.frame_size
         for tid, x1, y1, x2, y2, conf in raw_dets:
             cx_px = (x1 + x2) / 2
             cy_px = (y1 + y2) / 2
-            x_raw, y_raw = self.pixel_to_robot_mm(cx_px, cy_px)
-            x_mm, y_mm = self.cam_to_robot(x_raw, y_raw)
-            self.tracker.update(tid, x_mm, y_mm, now)
+            x_raw, y_raw, x_mm, y_mm = self.locate(cx_px, cy_px)
             active.append(tid)
-            vx, vy, speed = self.tracker.velocity(tid)
+            if x_mm is not None:
+                self.tracker.update(tid, x_mm, y_mm, t_cap)
+                vx, vy, speed = self.tracker.velocity(tid)
+            else:
+                vx = vy = speed = 0.0
+            edge = x1 <= 3 or y1 <= 3 or x2 >= fw - 4 or y2 >= fh - 4
             detections.append(Detection(
                 id=tid, x_px=int(cx_px), y_px=int(cy_px),
                 bbox=(int(x1), int(y1), int(x2), int(y2)),
                 x_mm=x_mm, y_mm=y_mm, x_raw=x_raw, y_raw=y_raw, vx=vx, vy=vy, speed=speed,
-                conf=conf, color=id_color(tid),
+                conf=conf, color=id_color(tid), cam=self.cfg.name, t=t_cap, edge=edge,
             ))
         self.tracker.cleanup(active)
 
         hud = hud or HudInfo()
         hud.device_text = "DEMO" if self.cfg.demo_mode else _hud_ascii(self.device_label)
         hud.inference_ms = self.inference_ms
+        if self.cfg.name and not hud.cam_text:
+            hud.cam_text = self.cfg.name
 
-        raw = frame.copy()                      # render рисует прямо в кадре
-        image = self.render(frame, detections, fps, hud)
+        if render:
+            raw = frame.copy()                      # render рисует прямо в кадре
+            image = self.render(frame, detections, fps, hud)
+        else:
+            raw, image = frame, None                # кадр не трогаем: его нарисуют позже на копии
         return VisionFrame(
             image=image,
             detections=detections,
@@ -524,6 +660,7 @@ class VisionEngine:
             inference_ms=self.inference_ms,
             device_label=hud.device_text,
             raw=raw,
+            t_capture=t_cap,
         )
 
     TRACK_CONF_FLOOR = 0.15       # трекеру отдаём и слабые боксы, чтобы он не терял id
@@ -538,7 +675,7 @@ class VisionEngine:
         out = []
         from .compute_device import INFER_LOCK
         with INFER_LOCK:
-            results = self.model.track(frame, imgsz=self.cfg.imgsz, persist=True,
+            results = self.model.track(frame, imgsz=self.cfg.imgsz, persist=True, iou=self.cfg.iou, tracker=self.cfg.tracker,
                                        conf=min(self.cfg.conf, self.TRACK_CONF_FLOOR), verbose=False,
                                        device=self.torch_device)
         shown = getattr(self, "_shown_ids", set())
@@ -563,6 +700,9 @@ class VisionEngine:
     def _demo_frame(self):
         """Синтетический кадр: две «печеньки» едут по конвейеру. Без камеры и YOLO."""
         w, h = self.cfg.frame_width, self.cfg.frame_height
+        if self.cfg.demo_source is not None:
+            time.sleep(0.04)                      # как будто камера: ~25 кадров в секунду
+            return self.cfg.demo_source(w, h)
         frame = np.full((h, w, 3), (28, 30, 38), dtype=np.uint8)
         cv2.rectangle(frame, (0, h // 2 - 90), (w, h // 2 + 90), (52, 56, 68), -1)
         for gx in range(0, w, 60):
@@ -586,8 +726,24 @@ class VisionEngine:
         return frame, dets
 
     def render(self, frame, detections: list[Detection],
-               fps: float, hud: HudInfo) -> np.ndarray:
-        """Рисует боксы, подписи, HUD и правую панель трекера."""
+               fps: float, hud: HudInfo, overlay: Optional[Callable] = None) -> np.ndarray:
+        """
+        Рисует боксы, подписи, HUD и правую панель трекера.
+        preview_width уменьшает кадр ДО отрисовки: подписи остаются читаемыми,
+        а JPEG для пульта — лёгким. overlay(img, s) рисует поверх (сетка привязки).
+        """
+        s = 1.0
+        pw = self.cfg.preview_width
+        if pw and frame.shape[1] > pw:
+            s = pw / frame.shape[1]
+            frame = cv2.resize(frame, (pw, int(round(frame.shape[0] * s))), interpolation=cv2.INTER_AREA)
+            detections = [replace(d, bbox=tuple(int(v * s) for v in d.bbox),
+                                  x_px=int(d.x_px * s), y_px=int(d.y_px * s)) for d in detections]
+        if overlay is not None:
+            try:
+                overlay(frame, s)
+            except Exception:
+                pass                              # наложение — подсказка, кадр важнее
         for d in detections:
             x1, y1, x2, y2 = d.bbox
             draw_corners(frame, x1, y1, x2, y2, d.color)
@@ -595,8 +751,9 @@ class VisionEngine:
             draw_detection_label(frame, d)
 
         fh, fw = frame.shape[:2]
-        draw_hud(frame, fps, self.tracker.total, len(detections),
-                 datetime.now().strftime("%H:%M:%S.%f")[:-3], hud, fw, fh)
+        if self.cfg.draw_hud:
+            draw_hud(frame, fps, self.tracker.total, len(detections),
+                     datetime.now().strftime("%H:%M:%S.%f")[:-3], hud, fw, fh)
 
         if not self.cfg.show_tracker_panel:
             return frame

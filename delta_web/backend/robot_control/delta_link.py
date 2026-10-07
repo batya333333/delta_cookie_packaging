@@ -115,6 +115,10 @@ class RobotState:
     feed: float = 150.0            # скорость платформы, мм/с (прошивка 3.2+)
     ramp: int = 120                # время разгона, мс
     gear: float = 1.0              # редуктор мотор→плечо (ESP32-прошивка)
+    base_r: float = 68.4           # геометрия (3.7+): от центра до оси мотора, мм
+    eff_r: float = 28.8            # радиус платформы до шарниров тяг, мм
+    upper_arm: float = 300.0       # плечо между центрами шарниров, мм
+    lower_arm: float = 510.0       # тяга между центрами шарниров, мм
     motor_dir: tuple = (-1, -1, -1)  # знаки направления моторов
     current_ma: int = 0            # рабочий ток драйверов, мА (0 = не задавали)
     hold_percent: int = 0          # ток удержания, % (0 = не задавали)
@@ -140,6 +144,8 @@ class RobotState:
     sag_on: bool = False           # карта просадки по X/Y включена в кинематике платы
     sag_span: float = 150.0        # полусторона квадрата карты, мм
     sag_grid: tuple = ()           # 49 поправок, мм (сетка 7×7)
+    floor_ref: float = 0.0         # уровень пола в координатах платы (Z + просвет); 0 = не измерен
+    floor_level: float = 0.0       # измеренный уровень пола, машинная постоянная; 0 = не задан
     tof_mm: int = -1               # зазор под платформой по дальномеру, мм; −1 = нет цели/нет датчика
     tof_raw_mm: int = -1           # сырой замер датчика до поправки монтажа, мм
     tof_off_mm: float = 0.0        # поправка монтажа: сколько вычитается из замера
@@ -378,6 +384,27 @@ class DeltaLink:
             except Exception:
                 pass
 
+    def _apply_geometry(self, msg: dict) -> None:
+        """Геометрия от платы (3.7+): в состояние и в кинематику всего процесса."""
+        st = self.state
+        got = {}
+        for key, attr in (("base_r", "base_r"), ("eff_r", "eff_r"),
+                          ("upper", "upper_arm"), ("lower", "lower_arm")):
+            if key in msg:
+                try:
+                    got[key] = float(msg[key])
+                except (TypeError, ValueError):
+                    continue
+                setattr(st, attr, got[key])
+        from .delta_kinematics import GEOMETRY_DEFAULTS, set_geometry
+        if not got and msg.get("status") == "info":
+            # прошивка до 3.7 геометрию не шлёт — у неё заводская, зашитая в код
+            got = dict(GEOMETRY_DEFAULTS)
+            st.base_r, st.eff_r = got["base_r"], got["eff_r"]
+            st.upper_arm, st.lower_arm = got["upper"], got["lower"]
+        if got:
+            set_geometry(**got)
+
     def _apply_message(self, msg: dict) -> None:
         st = self.state
         changed = True
@@ -392,8 +419,8 @@ class DeltaLink:
             if self.on_drivers:
                 try:
                     self.on_drivers(self.last_drivers)
-                except Exception:
-                    pass
+                except Exception as exc:          # ошибку обработчика не глотаем молча — в лог пульта
+                    self._log("er", f"обработка ответа драйверов: {type(exc).__name__}: {exc}")
             return
 
         status = msg.get("status", "")
@@ -451,6 +478,7 @@ class DeltaLink:
             st.feed = float(msg.get("feed", st.feed))
             st.ramp = int(msg.get("ramp", st.ramp))
             st.gear = float(msg.get("gear", st.gear))
+            self._apply_geometry(msg)
             st.steps_per_deg = float(msg.get("steps_per_deg", st.steps_per_deg))
             if isinstance(msg.get("dir"), list) and len(msg["dir"]) == 3:
                 st.motor_dir = tuple(int(v) for v in msg["dir"])
@@ -514,6 +542,10 @@ class DeltaLink:
             if "vac_low" in msg: st.vac_active_low = bool(msg["vac_low"])
         if status == "info":
             if "sag_on" in msg: st.sag_on = bool(msg["sag_on"])
+            try: st.floor_ref = float(msg.get("floor_ref", st.floor_ref))
+            except (TypeError, ValueError): pass
+            try: st.floor_level = float(msg.get("floor_level", st.floor_level))
+            except (TypeError, ValueError): pass
             try: st.sag_span = float(msg.get("sag_span", st.sag_span))
             except (TypeError, ValueError): pass
         if status in ("info", "config_ok"):
@@ -762,14 +794,18 @@ class DeltaLink:
         if n * n != len(grid) or n < 2:
             return 0.0
         step = 2.0 * st.sag_span / (n - 1)
-        fx = min(max((x + st.sag_span) / step, 0.0), n - 1.0)
-        fy = min(max((y + st.sag_span) / step, 0.0), n - 1.0)
-        i0, j0 = int(fx), int(fy)
-        i1, j1 = min(i0 + 1, n - 1), min(j0 + 1, n - 1)
-        tx, ty = fx - i0, fy - j0
+        fx = (x + st.sag_span) / step
+        fy = (y + st.sag_span) / step
+        # за краем сетки продолжаем наклон крайней ячейки — как в прошивке
+        i0 = min(max(int(fx // 1), 0), n - 2)
+        j0 = min(max(int(fy // 1), 0), n - 2)
+        i1, j1 = i0 + 1, j0 + 1
+        tx = min(max(fx - i0, -2.0), 3.0)
+        ty = min(max(fy - j0, -2.0), 3.0)
         a, b = grid[j0 * n + i0], grid[j0 * n + i1]
         c, d = grid[j1 * n + i0], grid[j1 * n + i1]
-        return (a * (1 - tx) + b * tx) * (1 - ty) + (c * (1 - tx) + d * tx) * ty
+        v = (a * (1 - tx) + b * tx) * (1 - ty) + (c * (1 - tx) + d * tx) * ty
+        return min(max(v, -200.0), 200.0)
 
     def _remember(self, cmd_id: int, error: Optional[str]) -> None:
         self._results[int(cmd_id)] = str(error) if error else ""
@@ -1009,6 +1045,12 @@ class DeltaLink:
         """Внутреннее дробление шага MPlyer (0x89): тише и плавнее на малых скоростях."""
         return self.send({"type": "mplyer", "on": bool(on)}, with_id=False)
 
+    def set_floor_level(self, mm: float, save: bool = True):
+        """Уровень пола (Z + просвет) как машинная постоянная: по нему считается абсолютная высота."""
+        payload = {"type": "config", "floor_level": float(mm)}
+        if save: payload["save"] = True
+        return self.send(payload, with_id=False)
+
     def set_tof_check(self, tol_mm: float, save: bool = False):
         """Допуск сверки позы с дальномером, мм; 0 — сверка выключена (нужна на время калибровки)."""
         payload = {"type": "config", "tof_check": float(tol_mm)}
@@ -1065,6 +1107,18 @@ class DeltaLink:
             payload["save"] = True
         return self.send(payload, with_id=False)
 
+    def set_geometry(self, base_r: Optional[float] = None, eff_r: Optional[float] = None,
+                     upper: Optional[float] = None, lower: Optional[float] = None,
+                     save: bool = False) -> Optional[int]:
+        """Геометрия плеч (3.7+), мм. Смена сбрасывает синхронизацию, как редуктор."""
+        payload: dict = {"type": "config"}
+        for key, val in (("base_r", base_r), ("eff_r", eff_r), ("upper", upper), ("lower", lower)):
+            if val is not None:
+                payload[key] = round(float(val), 2)
+        if save:
+            payload["save"] = True
+        return self.send(payload, with_id=False)
+
     def speed(self, value: Optional[float] = None, feed: Optional[float] = None,
               save: bool = False, ramp: Optional[int] = None) -> Optional[int]:
         """value — потолок по валу (об/мин), feed — скорость платформы (мм/с), ramp — разгон (мс)."""
@@ -1114,6 +1168,11 @@ class DeltaLink:
         return {"enc": enc, "err": [round(e, 1) for e in err],
                 "ang": [round(a, 2) for a in ang_actual], "enc_ok": True}
 
+    def _sim_geometry(self) -> dict:
+        st = self.state
+        return {"base_r": round(st.base_r, 1), "eff_r": round(st.eff_r, 1),
+                "upper": round(st.upper_arm, 1), "lower": round(st.lower_arm, 1)}
+
     def _simulate(self, line: str) -> None:
         try:
             msg = json.loads(line)
@@ -1149,7 +1208,8 @@ class DeltaLink:
                    "amin": st.angle_min, "amax": st.angle_max,
                    "speed": st.speed, "feed": st.feed, "autofix": st.autofix, "held": st.motors_held,
                    "queue": 12, "gear": st.gear, "dir": list(st.motor_dir),
-                   "steps_per_deg": round(8.8888 * st.gear, 2), "saved": st.config_saved})
+                   "steps_per_deg": round(8.8888 * st.gear, 2), "saved": st.config_saved,
+                   **self._sim_geometry()})
         elif kind in ("setpos", "zero"):
             reply({"status": "position_synced",
                    "x": msg.get("x", 0.0), "y": msg.get("y", 0.0),
@@ -1215,9 +1275,22 @@ class DeltaLink:
                 st.autofix = bool(msg["autofix"])
             if "verify" in msg:
                 st.verify_on = bool(msg["verify"])
+            geo = {}
+            for key, attr, lo, hi in (("base_r", "base_r", 0, 600), ("eff_r", "eff_r", 0, 300),
+                                      ("upper", "upper_arm", 50, 1000), ("lower", "lower_arm", 100, 2000)):
+                if key in msg:
+                    v = float(msg[key])
+                    if lo <= v <= hi and v != getattr(st, attr):
+                        geo[attr] = v
+            if geo:                                   # как у платы: смена геометрии сбрасывает синхронизацию
+                for attr, v in geo.items():
+                    setattr(st, attr, v)
+                st.synced = False
+                st.queue = 0
             reply({"status": "config_ok", "speed": msg.get("speed", st.speed), "feed": st.feed, "ramp": st.ramp,
                    "autofix": st.autofix, "verify": st.verify_on,
-                   "gear": st.gear, "steps_per_deg": round(8.8888 * st.gear, 2)})
+                   "gear": st.gear, "steps_per_deg": round(8.8888 * st.gear, 2),
+                   **self._sim_geometry(), "synced": st.synced})
         elif kind == "drv":
             st = self.state
             # симулятор: импульсы считаем от «позы» по кинематике, чтобы мастер калибровки работал
@@ -1262,8 +1335,11 @@ class DeltaLink:
                 if "dir" in msg: st.motor_dir = tuple(msg["dir"])
                 name = "config_saved" if kind == "save" else "limits_ok"
             saved = bool(msg.get("save")) or kind == "save" or st.config_saved
-            if msg.get("reset"): st.motor_dir = (-1, -1, -1)
-            reply({"status": name, **vals, "dir": list(st.motor_dir),
+            if msg.get("reset"):
+                st.motor_dir = (-1, -1, -1)
+                st.base_r, st.eff_r, st.upper_arm, st.lower_arm = RobotState.base_r, RobotState.eff_r, \
+                    RobotState.upper_arm, RobotState.lower_arm
+            reply({"status": name, **vals, "dir": list(st.motor_dir), **self._sim_geometry(),
                    "steps_per_deg": round(8.8888 * vals["gear"], 2),
                    "speed": st.speed, "saved": saved and not msg.get("reset"),
                    "synced": st.synced})

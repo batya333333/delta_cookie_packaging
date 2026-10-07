@@ -22,10 +22,37 @@ from typing import Optional
 
 # Геометрия — должна совпадать с прошивкой.
 # Длины плеча и тяги между центрами шарниров: замеры владельца 2026-09-17.
+# Это ЗАВОДСКИЕ значения; рабочие лежат в GEOMETRY и приходят от платы (3.7+).
 BASE_RADIUS = 68.4
 EFFECTOR_RADIUS = 28.8
 UPPER_ARM = 300.0
 LOWER_ARM = 510.0
+
+# Текущая геометрия — одна на процесс: все экземпляры DeltaKinematics читают её
+# в момент расчёта, поэтому следуют за платой без пересоздания.
+#   base_r — от центра до оси мотора, eff_r — радиус платформы,
+#   upper — плечо, lower — тяга (мм, между центрами шарниров)
+GEOMETRY_DEFAULTS = {"base_r": BASE_RADIUS, "eff_r": EFFECTOR_RADIUS,
+                     "upper": UPPER_ARM, "lower": LOWER_ARM}
+GEOMETRY: dict = dict(GEOMETRY_DEFAULTS)
+
+
+def set_geometry(base_r: Optional[float] = None, eff_r: Optional[float] = None,
+                 upper: Optional[float] = None, lower: Optional[float] = None) -> bool:
+    """Обновить геометрию (None — оставить). True, если что-то изменилось."""
+    changed = False
+    for key, val in (("base_r", base_r), ("eff_r", eff_r), ("upper", upper), ("lower", lower)):
+        if val is None:
+            continue
+        val = float(val)
+        if math.isfinite(val) and abs(GEOMETRY[key] - val) > 1e-6:
+            GEOMETRY[key] = val
+            changed = True
+    return changed
+
+
+def reset_geometry() -> None:
+    GEOMETRY.update(GEOMETRY_DEFAULTS)
 MOTOR_ANGLES = (-90.0, 30.0, 150.0)
 STEPS_PER_DEGREE = 20.0
 IK_Z_SIGN = -1.0
@@ -67,19 +94,22 @@ class DeltaKinematics:
     @staticmethod
     def _arm_angle(x: float, y: float, ik_z: float, motor_angle_deg: float) -> Optional[float]:
         """В плоскости плеча: ось мотора в (0, y1), y1 = −R; шарнир платформы в
-        (x0, y0 − r, z). Локоть — на окружности UPPER_ARM вокруг оси и на
-        расстоянии LOWER_ARM от шарнира. 0° = горизонтально, больше = ниже."""
+        (x0, y0 − r, z). Локоть — на окружности плеча вокруг оси и на
+        расстоянии тяги от шарнира. 0° = горизонтально, больше = ниже.
+        Геометрия — из GEOMETRY на момент вызова."""
+        g = GEOMETRY
+        upper, lower = g["upper"], g["lower"]
         phi = math.radians(motor_angle_deg)
         x0 = x * math.cos(phi) + y * math.sin(phi)
-        y0 = y * math.cos(phi) - x * math.sin(phi) - EFFECTOR_RADIUS
-        y1 = -BASE_RADIUS
+        y0 = y * math.cos(phi) - x * math.sin(phi) - g["eff_r"]
+        y1 = -g["base_r"]
         z0 = ik_z
         if abs(z0) < 0.001:
             return None
 
-        a = (x0 * x0 + y0 * y0 + z0 * z0 + UPPER_ARM ** 2 - LOWER_ARM ** 2 - y1 * y1) / (2.0 * z0)
+        a = (x0 * x0 + y0 * y0 + z0 * z0 + upper ** 2 - lower ** 2 - y1 * y1) / (2.0 * z0)
         b = (y1 - y0) / z0
-        d = -((a + b * y1) ** 2) + UPPER_ARM ** 2 * (b * b + 1.0)
+        d = -((a + b * y1) ** 2) + upper ** 2 * (b * b + 1.0)
         if d < 0.0:
             return None
 

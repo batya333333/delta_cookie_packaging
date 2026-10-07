@@ -9,3 +9,12 @@ __pycache__/
 delta_web/backend/computer_vision/models/*/last.pt
 # записи с камеры платформы для обучения (видео + кадры)
 delta_web/dataset/
+
+# автопривязка камер: кадры и данные последнего объезда
+delta_web/autocal_frames/
+delta_web/autocal_last.json
+delta_web/demo_frames/
+delta_web/datasets/
+delta_web/runs/
+delta_web/runs_*.log
+delta_web/tools/__pycache__/

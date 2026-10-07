@@ -6,7 +6,8 @@ server.py — локальный веб-сервер пульта. Только 
     GET  /api/state        полный снимок состояния (первая отрисовка)
     POST /api/cmd          {"action": "...", "args": {...}} → {"ok": true, ...} | {"error": "..."}
     GET  /events           Server-Sent Events: state, line, msg, vision, cal, drivers, toast…
-    GET  /video            MJPEG-поток с кадрами зрения (multipart/x-mixed-replace)
+    GET  /video?cam=A      MJPEG-поток верхней камеры A, B… (multipart/x-mixed-replace); без cam — первая
+    GET  /frame.jpg?cam=B  последний кадр камеры с разметкой; /raw.jpg?cam=B — без разметки
 
 Почему не WebSocket: SSE + POST покрывают всё (события идут от сервера,
 команды — от браузера), а зависимостей не нужно ни одной.
@@ -21,7 +22,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from .app import CommandError, RobotApp
 
@@ -65,7 +66,9 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---------------------------------------------------------------- routes
     def do_GET(self) -> None:
-        path = urlparse(self.path).path
+        url = urlparse(self.path)
+        path = url.path
+        cam = (parse_qs(url.query).get("cam") or [""])[0].strip().upper()[:2] or None
         if path == "/" or path == "/index.html":
             return self._file(WEB_DIR / "index.html")
         if path.startswith("/static/"):
@@ -75,12 +78,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/events":
             return self._sse()
         if path == "/video":
-            return self._mjpeg()
+            return self._mjpeg(lambda: self.app.latest_jpeg(cam))
         if path == "/hand_video":
             return self._mjpeg(self.app.hand.latest_jpeg)
         if path in ("/frame.jpg", "/raw.jpg", "/hand.jpg"):
-            jpeg = (self.app.latest_jpeg() if path == "/frame.jpg" else
-                    self.app.latest_raw_jpeg() if path == "/raw.jpg" else self.app.hand.latest_jpeg())
+            jpeg = (self.app.latest_jpeg(cam) if path == "/frame.jpg" else
+                    self.app.latest_raw_jpeg(cam) if path == "/raw.jpg" else self.app.hand.latest_jpeg())
             if jpeg is None:
                 return self._json(503, {"error": "нет кадра"})
             self.send_response(200)

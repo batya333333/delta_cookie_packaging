@@ -44,7 +44,10 @@
     <section class="screen on" id="s-control">
       <div class="blocker" id="blocker" hidden>
         <span id="blockerText">Плата не знает, где схват — координатные движения отклоняются. Синхронизируй позицию.</span>
-        <button class="btn primary" data-act="adopt()" id="adoptBanner" title="Плата читает углы плеч по энкодерам и объявляет эту точку текущей — ничего не двигается">Принять позу по энкодерам</button>
+        <button class="btn" data-act="lift(30)" title="Сырой ход вверх, пока просвет не вырастет на 30 мм — синхронизация не нужна. Когда платформа висит слишком низко и привязка не проходит">▲ Поднять</button>
+        <button class="btn primary" data-act="setposTof()" id="tofPosBanner" title="Высота по реальному просвету и уровню пола — не зависит от прошлых привязок; если платформа ниже рабочей зоны, сначала сама поднимется">Высота по датчику</button>
+        <button class="btn" data-act="camSync()" title="X/Y — по меткам платформы в кадрах камер, высота — по дальномеру. После перезагрузки платы, когда платформа не в центре">Поза по камерам</button>
+        <button class="btn" data-act="adopt()" id="adoptBanner" title="Плата читает углы плеч по энкодерам и объявляет эту точку текущей — ничего не двигается">Принять позу по энкодерам</button>
         <button class="btn" data-act="setpos()" title="Объявить текущей точкой то, что введено в полях X/Y/Z">SetPos по полям</button>
         <button class="btn" data-act="levelSetpos()" title="Все три плеча выставлены горизонтально (уровень на плечо) — модель сама посчитает высоту">Плечи горизонтальны → SetPos</button>
       </div>
@@ -117,11 +120,20 @@
           </div>
           <div class="row">
             <button class="btn sm ghost" data-act="imuZero()" id="imuZeroBtn" title="Принять текущий наклон платформы за ноль">Обнулить наклон</button>
-            <label class="field">сейчас под низом, мм<input class="num" id="tofNowIn" value="0" style="width:56px"></label>
-            <button class="btn sm ghost" data-act="tofZero()" id="tofZeroBtn" title="Плата запомнит поправку монтажа: измеренное минус этот зазор">Привязать просвет</button>
+            <button class="btn sm primary" data-act="setposTof()" id="tofPosBtn" title="Робот принимает свою высоту по реальному просвету: Z = уровень пола − просвет. Если платформа ниже рабочей зоны — сначала сам поднимется">Высота по датчику</button>
+            <button class="btn sm ghost" data-act="camSync()" title="X/Y — по меткам платформы в кадрах камер, высота — по дальномеру">Поза по камерам</button>
+            <button class="btn sm ghost" data-act="tofReset()" id="tofResetBtn" hidden title="Убрать поправку монтажа: просвет снова равен замеру датчика">Сбросить поправку</button>
             <button class="btn sm ghost" data-act="sensorsReinit()" title="Переподнять оба датчика на шине I2C">Переподнять датчики</button>
+            <button class="btn sm" data-act="sagLearn()" id="sagLearnBtn" title="Померить просвет здесь, вписать разницу в карту просадки и переехать на исправленную высоту">Автокоррекция высоты</button>
           </div>
           <div class="hint">Дальномер VL53L0X смотрит вниз с платформы и даёт просвет до полотна; по нему же работает защита снизу и сверху. Акселерометр MPU6050 даёт наклон от опоры и тряску: в покое около 0,006 g, на ходу 0,03 и выше. Пропал датчик с шины — плата поднимает его сама раз в три секунды, кнопка нужна, если он вернулся, а настройки слетели.</div>
+          <details class="pts"><summary>Поправка монтажа дальномера</summary>
+            <div class="row">
+              <label class="field">под платформой по линейке, мм<input class="num" id="tofNowIn" placeholder="мм" style="width:64px"></label>
+              <button class="btn sm ghost" data-act="tofZero()" id="tofZeroBtn" style="align-self:end" title="Плата запомнит поправку: замер минус это число. Нужна, только если датчик стоит выше или ниже низа платформы">Задать поправку</button>
+            </div>
+            <div class="hint">Меняет показания датчика, а не позу робота. Меряй линейкой реальный зазор — ноль сюда не вводи, если платформа не лежит на полотне.</div>
+          </details>
         </div>
 
         <div class="card">
@@ -226,20 +238,37 @@
     <section class="screen" id="s-vision">
       <div class="grid g21">
         <div class="card">
-          <div class="video"><img id="video" alt="" hidden><div class="off" id="cvOff">Зрение выключено</div><div class="hud" id="hud" hidden><span>FPS <b id="fps">—</b> · <b id="devHud">—</b></span><span>TOTAL <b id="tot">0</b> · IN FRAME <b id="inf">0</b></span></div></div>
+          <div class="videos" id="videos">
+            <figure class="video" data-cam="A"><figcaption><b class="camtag cA">A</b><span class="vcap" id="vcapA">—</span><button class="vsolo" data-act="camSolo('A')" title="крупно / обе камеры">⤢</button></figcaption><img id="videoA" alt="Верхняя камера A" hidden><div class="off" id="offA">Зрение выключено</div></figure>
+            <figure class="video" data-cam="B"><figcaption><b class="camtag cB">B</b><span class="vcap" id="vcapB">—</span><button class="vsolo" data-act="camSolo('B')" title="крупно / обе камеры">⤢</button></figcaption><img id="videoB" alt="Верхняя камера B" hidden><div class="off" id="offB">Зрение выключено</div></figure>
+          </div>
           <div class="row">
             <button class="btn primary" id="cvBtn" data-act="cvToggle()">▶ Старт зрения</button>
-            <label class="field">камера<input class="num" id="camSel" value="0" style="width:56px"></label><button class="btn ghost sm" data-act="listCameras()" style="align-self:end" title="какие камеры видит система и под какими индексами">какие есть?</button>
+            <label class="field">камера A<select id="camA" class="camsel"></select></label>
+            <label class="field">камера B<select id="camB" class="camsel"></select></label>
+            <button class="btn ghost sm" data-act="listCameras(true)" style="align-self:end" title="какие камеры видит система и под какими индексами">обновить список</button>
+            <label class="field">кадр<select id="resSel"><option value="1920x1080">1920×1080</option><option value="1280x720">1280×720</option><option value="640x480">640×480</option></select></label>
+            <label class="field" title="до какого размера сжимать кадр для сети: больше — мелкие печенья видны лучше, но медленнее">сеть, px<select id="imgszSel"><option>960</option><option>1280</option><option>640</option><option>416</option></select></label>
+          </div>
+          <div class="row">
             <label class="field">модель<div class="chips" id="modelChips"></div></label>
             <label class="field">conf ≥ <span class="num" id="confV">0.40</span><input type="range" id="confRange" min="0.1" max="0.9" step="0.05" value="0.4" data-in="confInput"></label>
-            <label class="field">H камеры, мм<input class="num" id="camH" value="400" style="width:70px" data-in="confInput"></label>
-            <label class="toggle" style="align-self:end"><input type="checkbox" id="demoChk"><i></i>демо без камеры</label>
+            <label class="toggle" style="align-self:end"><input type="checkbox" id="demoChk"><i></i>демо без камер</label>
           </div>
           <div class="row"><span class="hint">Вычислитель</span><div class="chips" id="devChips"></div><span class="grow"></span><button class="btn ghost sm" data-act="bench()">Замерить</button></div>
-          <div class="hint" id="visionHint">Без привязки (0,0) = центр кадра, оси — оси кадра. Сделай привязку ниже, и «ехать» будет ставить схват ровно над печеньем.</div>
-          <h2 style="margin-top:6px">Привязка камеры к роботу <span class="state mute" id="ccState" style="margin-left:auto">нет</span></h2>
-          <div class="hint">1. Положи печенье в кадр, в его строке нажми <b>точка</b>. 2. Джогом подведи схват ровно над ним (на Z подлёта) и нажми <b>схват над ним</b>. 3. Повтори с печеньем в другом углу кадра, лучше ещё и третьим. После двух точек привязка работает, после трёх учитывается и наклон камеры.</div>
-          <div class="row"><button class="btn primary sm" id="ccHere" data-act="camHere()" disabled>схват над ним</button><label class="toggle" style="align-self:end"><input type="checkbox" id="ccMirror"><i></i>зеркало (при 2 точках)</label><button class="btn ghost sm" data-act="camReset()">сбросить</button><span class="hint num" id="ccInfo"></span></div>
+          <h2 style="margin-top:6px">Привязка камер к роботу <span class="state mute" id="ccState" style="margin-left:auto">нет</span></h2>
+          <div class="hint">Камеры смотрят на полотно наискось с разных сторон, поэтому у каждой своя привязка «пиксель → мм робота». Обе дают координаты в осях робота, и одно печенье получает один ID.</div>
+          <div class="hint"><b>Автоматически.</b> Наклей метку ArUco ID 0 (лист <span class="num">markers/aruco_markers_A4.pdf</span>, печать 100 %) плашмя на верх платформы (на край можно: подписью к центру платформы) и впиши, сколько мм от низа платформы (окошко дальномера) до верха метки и от центра метки до оси присоски. Нажми <b>автопривязка</b>: робот плавно объедет ~25 точек на трёх высотах, и все камеры, которые видят метку, привяжутся за один проход (около 5 минут).</div>
+          <div class="row"><label class="field">метка над дальномером, мм<input class="num" id="acTop" placeholder="мм" style="width:64px"></label><label class="field">сторона метки, мм<input class="num" id="acMarker" value="40" style="width:52px"></label><label class="field" title="от центра метки (перекрестье) до оси присоски; метку клеить подписью к центру платформы">до присоски, мм<input class="num" id="acOff" value="0" style="width:52px"></label><label class="field">толщина печенья, мм<input class="num" id="acCookie" value="8" style="width:52px"></label><button class="btn primary sm" id="acBtn" data-act="camAutocal()" style="align-self:end">автопривязка</button><span class="hint num" id="acInfo" style="align-self:end"></span></div>
+          <div class="row"><label class="field" title="просвет по дальномеру над печеньем; где плечам круто, робот зависнет чуть выше">облёт, просвет мм<input class="num" id="hvClear" value="130" style="width:56px"></label><label class="field">пауза, с<input class="num" id="hvDwell" value="3" style="width:44px"></label><button class="btn sm" data-act="hoverTour()" style="align-self:end">облететь печенья</button><span class="hint num" id="hvInfo" style="align-self:end"></span></div>
+          <div class="row"><label class="field" title="высота коробки, на которой лежат печенья; 0 — печенья на полотне">коробка, мм<input class="num" id="bdBox" value="110" style="width:52px"></label><label class="field" title="от окошка дальномера до кончика присоски (по касанию ~70)">присоска, мм<input class="num" id="bdCup" value="70" style="width:48px"></label><label class="field" title="на сколько не доходить присоской до печенья">зазор, мм<input class="num" id="bdGap" value="25" style="width:44px"></label><label class="toggle" style="align-self:end"><input type="checkbox" id="bdVac"><i></i>вакуум</label><button class="btn sm" data-act="boxDemo()" style="align-self:end" title="к каждому печенью: высоко → вниз по дальномеру → вверх → за край коробки → сброс в воздухе (ниже коробки не опускается)">демо: навести и сбросить</button></div>
+          <div class="hint"><b>Касанием.</b> Кликни по печенью в кадре (в обоих, если его видят обе камеры) или нажми <b>точка</b> в его строке. Джогом поставь схват ровно над ним и нажми <b>схват над ним</b>. Нужно 5–6 точек по всему полотну, лучше ближе к углам. Alt+клик отмечает место без печенья.</div>
+          <div class="hint"><b>По печеньям.</b> Когда одна камера привязана, вторая берёт координаты у неё. Разложи 6–8 печений неровно там, где их видят обе камеры, и нажми <b>B по A</b>.</div>
+          <div class="calcams" id="calCams"></div>
+          <div class="row"><button class="btn primary sm" id="ccHere" data-act="camHere()" disabled>схват над ним</button><button class="btn ghost sm" id="ccClear" data-act="camMarkClear()" disabled>снять отметку</button><span class="hint num" id="ccInfo" style="align-self:center"></span></div>
+          <div class="row"><label class="toggle"><input type="checkbox" id="ovGrid"><i></i>сетка мм робота</label><label class="toggle"><input type="checkbox" id="ovPoints"><i></i>точки привязки</label><label class="toggle"><input type="checkbox" id="ovOthers"><i></i>оценки другой камеры</label><span class="grow"></span><button class="btn ghost sm" data-act="camSwap()" title="если камеры переткнули в другие USB-порты и роли перепутались">поменять A↔B</button></div>
+          <div class="agree" id="agree" hidden></div>
+          <details class="pts"><summary>Точки привязки <span class="num" id="ptsN"></span></summary><div class="tscroll"><table class="det"><thead><tr><th>кам.</th><th>№</th><th>пиксель</th><th>робот, мм</th><th title="ошибка точки по привязке, построенной без неё">ошибка</th><th>откуда</th><th></th></tr></thead><tbody id="ptsRows"></tbody></table></div></details>
           <div class="row"><button class="btn ghost sm" data-act="topParallax()" title="платформа поднимется на 40 мм и вернётся; по сдвигу метки считается поправка на высоту">замерить параллакс</button><span class="hint num" id="topInfo" style="align-self:end"></span></div>
           <div class="hint">Кнопка <b>навести</b> в строке печенья ведёт платформу по верхней камере: где жёлтая метка, там и платформа; цель — метка над печеньем с поправкой на высоту (параллакс). Работает и при неточной модели робота, потому что контур замкнут по картинке.</div>
           <h2 style="margin-top:6px">Камера на платформе · доводка <span class="state mute" id="hdState" style="margin-left:auto">выкл</span></h2>
@@ -258,9 +287,23 @@
           <div class="hint" id="pickHint">Z захвата больше Z подлёта (меньше Z = выше). Проверяется до отправки.</div>
           <div class="hint">Полный автоцикл для одного печенья: включи «доводка перед спуском» и нажми <b>захватить</b> в его строке — робот подлетит по верхней камере, довёдет по камере платформы, опустится, возьмёт и отнесёт в точку сброса. Для всех печений подряд — режим <b>Захват</b> выше. Кнопка <b>ехать</b> только ставит платформу над печеньем на Z подлёта.</div>
           <div class="stats"><div><b id="stDet">0</b><small>печенья всего</small></div><div><b id="stCmd">0</b><small>команд отправлено</small></div><div><b id="stCyc">0</b><small>циклов захвата</small></div></div>
-          <h2 style="margin-top:6px">Печенье в кадре · <span id="detN">0</span></h2>
-          <table class="det"><thead><tr><th>id</th><th>X мм</th><th>Y мм</th><th>мм/с</th><th>conf</th><th></th></tr></thead><tbody id="detRows"></tbody></table>
-          <div class="hint">Серым — то, что авто-режим не возьмёт; причина написана под номером: вне предела XY, ниже мин. conf или плечи не достают на этой высоте.</div>
+          <h2 style="margin-top:6px">Полотно сверху · мм робота <span class="hint num" id="tmInfo" style="margin-left:auto;text-transform:none;letter-spacing:0"></span></h2>
+          <div class="topmap">
+            <svg viewBox="-450 -450 900 900" id="topMap" role="img" aria-label="Вид сверху: печенья с обеих камер в осях робота">
+              <defs><pattern id="gr100" width="100" height="100" patternUnits="userSpaceOnUse"><path d="M100 0H0V100" fill="none" stroke="var(--line)" stroke-width="2"/></pattern></defs>
+              <rect x="-450" y="-450" width="900" height="900" fill="url(#gr100)"/>
+              <g id="tmFoot"></g>
+              <rect id="tmLim" x="-250" y="-250" width="500" height="500" fill="none" stroke="var(--accent)" stroke-width="3" stroke-dasharray="12 9" opacity=".7"/>
+              <line x1="-450" y1="0" x2="450" y2="0" stroke="var(--line-strong)" stroke-width="2"/><line x1="0" y1="-450" x2="0" y2="450" stroke="var(--line-strong)" stroke-width="2"/>
+              <text x="440" y="-10" text-anchor="end" class="tmax">X+</text><text x="10" y="-432" class="tmax">Y+</text>
+              <g id="tmDets"></g>
+              <g id="tmBot" opacity="0"><circle r="16" fill="none" stroke="var(--accent)" stroke-width="3"/><path d="M-26 0H-10M10 0H26M0 -26V-10M0 10V26" stroke="var(--accent)" stroke-width="3"/></g>
+            </svg>
+            <div class="tmlegend"><span><i class="sw ck"></i>печенье 60×45</span><span><i class="sw eA"></i>оценка A</span><span><i class="sw eB"></i>оценка B</span><span><i class="sw fA"></i>обзор камер</span><span><i class="sw bot"></i>схват</span></div>
+          </div>
+          <h2 style="margin-top:6px">Печенье · <span id="detN">0</span></h2>
+          <table class="det"><thead><tr><th>id</th><th>X мм</th><th>Y мм</th><th title="какие камеры видят печенье и насколько их оценки расходятся">камеры</th><th>мм/с</th><th>conf</th><th></th></tr></thead><tbody id="detRows"></tbody></table>
+          <div class="hint">Одна строка — одно печенье, даже если его видят обе камеры. Серым — то, что авто-режим не возьмёт; причина под номером: камера не привязана, камеры расходятся, вне предела XY, ниже мин. conf, плечи не достают.</div>
         </div>
       </div>
     </section>
@@ -279,6 +322,8 @@
         </div>
         <div class="card"><h2>Привод</h2>
           <div class="row"><label class="field">редуктор мотор→плечо<input class="num" id="gearIn"></label><button class="btn sm" data-act="gearApply()" style="align-self:end">Задать и сохранить</button><span class="state warn" id="gearState" style="align-self:end">—</span><span class="hint" style="align-self:end">имп./градус плеча: <span class="num" id="spd">—</span></span></div>
+          <div class="row"><label class="field" title="от центра робота до оси мотора (перпендикуляр)">R основания, мм<input class="num" id="geoBase"></label><label class="field" title="от центра платформы до оси шарниров тяг">r платформы, мм<input class="num" id="geoEff"></label><label class="field" title="плечо: ось мотора → шарнир локтя">плечо, мм<input class="num" id="geoUp"></label><label class="field" title="тяга: локоть → платформа, между центрами шарниров">тяга, мм<input class="num" id="geoLow"></label><button class="btn sm" data-act="geoApply()" style="align-self:end">Задать и сохранить</button></div>
+          <span class="hint">Геометрия плеч — кинематика платы и пульта (прошивка 3.7+). Смена сбрасывает синхронизацию: после — SetPos.</span>
           <span class="hint">Знаки моторов — если при общем «вниз» одно плечо идёт вверх, переверни его знак</span>
           <div class="signs" id="signs"><button data-m="0">−1<small>мотор 1</small></button><button data-m="1">−1<small>мотор 2</small></button><button data-m="2">−1<small>мотор 3</small></button></div>
           <div class="row"><label class="field">рабочий ток, мА<select id="ma"><option>2000</option><option>2400</option><option>2800</option><option selected>3200</option><option>3600</option><option>4000</option><option>4400</option></select></label><label class="field">удержание, %<select id="hold"><option>20</option><option>30</option><option>40</option><option selected>50</option><option>60</option><option>70</option></select></label><button class="btn" style="align-self:end" data-act="currentApply()">Задать ток</button></div>

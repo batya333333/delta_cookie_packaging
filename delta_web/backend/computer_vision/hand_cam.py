@@ -77,6 +77,7 @@ class HandCam:
     MIN_SOLIDITY = 0.75           # щётка/тени рваные, печенье — плотный прямоугольник
     ASPECT = (0.45, 2.2)          # стороны прямоугольника печенья
     EDGE_PX = 3
+    YOLO_IMGSZ = 640              # cookie_all на камере платформы: при 320 находит ~65 %, при 640 ~95 %
 
     def __init__(self, cal_path: Path):
         self.cal_path = cal_path
@@ -193,7 +194,8 @@ class HandCam:
                     dev, _label, _warn = resolve(device)
                     with INFER_LOCK:
                         model = YOLO(model_path)
-                        model.predict(np.zeros((320, 320, 3), np.uint8), imgsz=320, verbose=False, device=dev)   # прогрев здесь, под замком
+                        model.predict(np.zeros((self.YOLO_IMGSZ, self.YOLO_IMGSZ, 3), np.uint8), imgsz=self.YOLO_IMGSZ,
+                                      verbose=False, device=dev)   # прогрев здесь, под замком
                     self.yolo, self.yolo_name, self.yolo_path, self.yolo_device = model, model_name, model_path, dev
                     self.yolo_error = None
                 except Exception as exc:
@@ -209,7 +211,7 @@ class HandCam:
         h, w = frame.shape[:2]
         from .compute_device import INFER_LOCK
         with self._yolo_lock, INFER_LOCK:
-            res = self.yolo.predict(frame, imgsz=320, conf=self.yolo_conf, verbose=False, device=self.yolo_device)[0]
+            res = self.yolo.predict(frame, imgsz=self.YOLO_IMGSZ, conf=self.yolo_conf, verbose=False, device=self.yolo_device)[0]
         best = None
         for b in res.boxes:
             c = float(b.conf[0])
