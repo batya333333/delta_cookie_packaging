@@ -1275,6 +1275,8 @@ class DeltaLink:
                 st.autofix = bool(msg["autofix"])
             if "verify" in msg:
                 st.verify_on = bool(msg["verify"])
+            if "floor" in msg:                        # как у платы: защита пола приходит в config_ok
+                st.floor_mm = float(msg["floor"])
             geo = {}
             for key, attr, lo, hi in (("base_r", "base_r", 0, 600), ("eff_r", "eff_r", 0, 300),
                                       ("upper", "upper_arm", 50, 1000), ("lower", "lower_arm", 100, 2000)):
@@ -1288,7 +1290,7 @@ class DeltaLink:
                 st.synced = False
                 st.queue = 0
             reply({"status": "config_ok", "speed": msg.get("speed", st.speed), "feed": st.feed, "ramp": st.ramp,
-                   "autofix": st.autofix, "verify": st.verify_on,
+                   "autofix": st.autofix, "verify": st.verify_on, "floor": st.floor_mm,
                    "gear": st.gear, "steps_per_deg": round(8.8888 * st.gear, 2),
                    **self._sim_geometry(), "synced": st.synced})
         elif kind == "drv":

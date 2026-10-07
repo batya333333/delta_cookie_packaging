@@ -240,12 +240,13 @@ def draw_detection_label(img, det: Detection):
     cv2.putText(img, f"ID:{det.gid if det.gid is not None else det.id}", (x1, max(y1 - 8, 14)),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.55, det.color, 2, cv2.LINE_AA)
     base_y = y2 + 18 if y2 + 38 < fh - 30 else y1 - 38
-    text = (f"({det.x_mm:+.0f}, {det.y_mm:+.0f}) mm" if det.x_mm is not None and det.y_mm is not None
-            else "no map")
-    cv2.putText(img, text, (x1, base_y), cv2.FONT_HERSHEY_SIMPLEX, 0.42,
-                (200, 200, 200), 1, cv2.LINE_AA)
+    # без привязки мм нет — подпись «нет привязки» одна, в подписи кадра пульта (nomap), не у каждого печенья
+    if det.x_mm is not None and det.y_mm is not None:
+        cv2.putText(img, f"({det.x_mm:+.0f}, {det.y_mm:+.0f}) mm", (x1, base_y), cv2.FONT_HERSHEY_SIMPLEX, 0.42,
+                    (200, 200, 200), 1, cv2.LINE_AA)
+        base_y += 18
     if det.speed > 1:
-        cv2.putText(img, f"v={det.speed:.0f} mm/s", (x1, base_y + 18),
+        cv2.putText(img, f"v={det.speed:.0f} mm/s", (x1, base_y),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 255, 255), 1, cv2.LINE_AA)
         cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
         spd = max(det.speed, 1)

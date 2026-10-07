@@ -73,7 +73,7 @@
 #define VL53L0X_I2C_ADDR 0x29
 #endif
 
-#define FW_VERSION "3.7-esp32"
+#define FW_VERSION "3.7.1-esp32"
 
 // =======================================================
 // ПИНЫ ESP32 И ШИНА RS485
@@ -2414,13 +2414,18 @@ void triggerStall(uint8_t addr, float errDeg, const char* why) {
   activeLast = false;
   for (int i = 0; i < 4; i++) guardHits[i] = 0;
   setVacuum(false);
+  // Упор на подъёме — только стоп: отвод «назад по пути» опускал бы платформу к коробке
+  // (ложные упоры от отставания вала на подъёме роняли её). Иначе — вверх, от пола и печенья.
+  bool stallAscent = floorAscent;
+  float retractNow = stallAscent ? 0.0 : retractDeg;
 
   Serial.print(F("{\"event\":\"stall\",\"why\":\"")); Serial.print(why);
   Serial.print(F("\",\"motor\":")); Serial.print(addr);
   Serial.print(F(",\"shaft_err_deg\":")); Serial.print(errDeg, 2);
   if (id >= 0) { Serial.print(F(",\"id\":")); Serial.print(id); }
-  Serial.print(F(",\"retract_deg\":")); Serial.print(retractDeg, 1);
-  Serial.println(F(",\"msg\":\"упор: стоп, плечи вверх, нужен setpos\"}"));
+  Serial.print(F(",\"retract_deg\":")); Serial.print(retractNow, 1);
+  if (stallAscent) Serial.println(F(",\"ascent\":true,\"msg\":\"упор на подъёме: стоп без отвода, нужен setpos\"}"));
+  else             Serial.println(F(",\"msg\":\"упор: стоп, плечи вверх, нужен setpos\"}"));
 
   delay(150);                                         // дать драйверам встать после 0xF7
   // Внутренняя цель драйвера убежала вперёд на величину ошибки; относительный ход
@@ -2436,12 +2441,13 @@ void triggerStall(uint8_t addr, float errDeg, const char* why) {
     shaftMaxDeg = 0.0;
     return;
   }
-  long p = lroundf(retractDeg * stepsPerDegree());
-  if (p < 1) p = 1;
+  long p = stallAscent ? 0 : lroundf(retractNow * stepsPerDegree());
+  if (!stallAscent && p < 1) p = 1;
   for (uint8_t i = 0; i < 3; i++) {
     long actual = lroundf((float)lastEnc[i] / ENC_TICKS_PER_PULSE);
-    // назад по пройденному пути этого мотора; если он в этом ходе стоял — вверх (от пола)
-    long back = moveDirSign[i] ? -moveDirSign[i] * p : -p * MOTOR_DIR_SIGN[i];
+    // всем плечам вверх (от пола): «назад по пути» на горизонтальном ходе мог опустить платформу;
+    // на подъёме p = 0 — встаём там, где вал реально стоит (цель драйвера убежала вперёд)
+    long back = -p * MOTOR_DIR_SIGN[i];
     long target = actual + back;
     currentMotorPulses[i] = target;                        // дальше raw-ходы считаются от факта, не от старой цели
     fixOffset[i] = 0;

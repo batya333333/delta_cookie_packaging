@@ -133,6 +133,7 @@ function renderState() {
   $('pQ').textContent = st.queue; $('pQueue').className = 'pill ' + (st.queue ? 'acc' : '');
   $('pModeV').textContent = {off: 'ручной', move: 'ехать к печенью', pick: 'захват'}[st.auto_mode] || 'ручной';
   $('pMode').className = 'pill ' + (st.auto_mode && st.auto_mode !== 'off' ? 'acc' : '');
+  renderIdle(st.idle);
   $('blocker').hidden = !conn || st.synced;
   // без синхронизации доступен только подъём (Z ↑): им выводят платформу в рабочую зону перед привязкой
   document.querySelectorAll('#pad .btn').forEach(b => b.disabled = !conn || (!st.synced && b.dataset.z !== '-1'));
@@ -246,6 +247,31 @@ function renderState() {
   document.querySelectorAll('#seg button').forEach(b => b.setAttribute('aria-pressed', b.dataset.m === (st.auto_mode || 'off')));
   if (!st.pick_state || st.pick_state === 'idle') { if (cycleStep !== -1) { cycleStep = -1; renderCycle(); } }
 }
+// простой: отсчёт до отключения моторов — в шапке за 2 минуты, настройки — в «Приводе»
+const IDLE_HINT = 'Перед отключением платформа поднимается на высоту переезда, едет на стоянку и опускается к полу по дальномеру. За минуту — предупреждение; любое действие в пульте отменяет. После: «Включить моторы» → «Поза по камерам».';
+const fmtLeft = s => { s = Math.max(0, Math.round(s)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
+function renderIdle(d) {
+  if (!d) return;
+  const parking = d.phase === 'sleeping', soon = parking || (d.left_s != null && d.left_s <= 120);
+  $('pIdle').hidden = !soon;
+  if (soon) {
+    $('pIdle').className = 'pill idle ' + (parking ? 'crit' : 'warn');
+    $('pIdleT').textContent = parking ? 'Паркую и отключаю моторы' : 'Моторы выкл. через';
+    $('pIdleV').textContent = parking ? '' : fmtLeft(d.left_s);
+  }
+  if (!['idleMin', 'idleX', 'idleY'].includes(document.activeElement && document.activeElement.id)) {
+    $('idleChk').checked = !!d.on; $('idleMin').value = d.minutes; $('idleX').value = d.park[0]; $('idleY').value = d.park[1];
+  }
+  const failed = d.phase === 'off' && /^не отключил/.test(d.note || '');
+  $('idleState').className = 'state ' + (failed ? 'warn' : d.phase === 'off' ? 'mute' : d.phase === 'idle' ? 'ok' : 'warn');
+  $('idleState').textContent = d.phase === 'off' ? d.note : parking ? 'паркую…' : 'через ' + fmtLeft(d.left_s);
+  $('idleState').title = d.note || '';
+  const sp = d.spot, moved = sp && (sp.x !== d.park[0] || sp.y !== d.park[1]);
+  $('idleHint').className = 'hint' + (sp && !sp.ok && d.on ? ' warn' : '');
+  $('idleHint').textContent = !sp ? IDLE_HINT : sp.ok
+    ? `Стоянка (${sp.x}, ${sp.y})${moved ? ' — ближе к центру, заданная не достаётся' : ''}: опустится до ≈${sp.h} мм над полом. ` + IDLE_HINT
+    : `На стоянке (${sp.x}, ${sp.y}) платформу не опустить ниже ≈${sp.h} мм над полом (плечи ≤ 75°) — моторы по простою не отключатся: отпущенная, она упадёт и качнётся к центру. Нужна стоянка ближе к центру, где под ней пол (не выше ${d.tof_max} мм).`;
+}
 function fillWorkspace() {
   const st = ST; if (st.x_limit === undefined) return;
   $('wx').value = st.x_limit; $('wy').value = st.y_limit; $('wh').value = st.z_home; $('wzmin').value = st.z_min; $('wzmax').value = st.z_max;
@@ -307,7 +333,9 @@ function renderVision() {
       : v.error ? 'Зрение не запустилось: ' + v.error : v.stopped ? 'Зрение остановилось: ' + v.stopped
       : live ? 'Видео на паузе, пока вкладка не на экране' : c ? 'Зрение выключено' : 'Камера не выбрана');
     const txt = !c ? '—' : live ? `${c.index} · ${c.port || 'камера'} · ${(+c.fps).toFixed(0)} к/с · ${(+c.infer_ms).toFixed(0)} мс · печений ${c.n}` : `${c.index ?? '—'}${c.port ? ' · ' + c.port : ''}`;
-    setText(cap, c && c.note ? '⚠ ' + c.note : txt); cap.classList.toggle('warn', !!(c && c.note)); cap.title = (c && c.note) || txt;
+    const note = c && c.note ? '⚠ ' + c.note : '';
+    setText(cap, note || txt); cap.classList.toggle('warn', !!note); cap.title = note ? note + '\n' + txt : txt;
+    $('vnote' + r).hidden = !(c && c.nomap === true);   // флаг может не прийти — тогда подписи нет
   });
   $('stDet').textContent = v.total || 0; $('detN').textContent = (v.dets || []).length;
   if (v.cfg) {
@@ -652,6 +680,8 @@ const A = {
   async tolApply() { await api('set_verify', {on: $('verifyChk').checked, err_limit: $('tolRange').value}); toast('Допуск применён', 'ok'); },
   async saveCfg() { await api('save'); toast('Параметры сохранены в память платы', 'ok'); },
   async release() { await api('release'); toast('Защита от заклинивания снята'); },
+  async idleApply() { await api('idle', {on: $('idleChk').checked, minutes: $('idleMin').value, park: [$('idleX').value, $('idleY').value]}); },
+  async idleSnooze() { await api('idle', {snooze: true}); toast('Отключение по простою отложено — отсчёт заново', 'ok'); },
   // лог
   clearLog() { LOG.length = 0; renderLog(); },
   async sendCmd() { const v = $('cmdIn').value.trim(); if (!v) return; await api('send_raw', {line: v}); $('cmdIn').value = ''; },
@@ -686,6 +716,7 @@ document.addEventListener('change', e => {
   if (['ovGrid', 'ovPoints', 'ovOthers'].includes(e.target.id)) api('cam_overlay', {grid: $('ovGrid').checked, points: $('ovPoints').checked, others: $('ovOthers').checked}).catch(() => {});
   if (['camA', 'camB', 'resSel', 'imgszSel'].includes(e.target.id)) { e.target.dataset.dirty = '1'; if (VIS.on) toast('Применится при следующем запуске зрения'); }
   if (e.target === $('vacLowChk')) A.vacPolarity().catch(() => {});
+  if (['idleChk', 'idleMin', 'idleX', 'idleY'].includes(e.target.id)) A.idleApply().catch(() => {});
 });
 $('nav').addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; document.querySelectorAll('#nav button').forEach(x => x.removeAttribute('aria-current')); b.setAttribute('aria-current', 'page'); document.querySelectorAll('.screen').forEach(s => s.classList.toggle('on', s.id === 's-' + b.dataset.s)); renderVision(); });
 document.addEventListener('visibilitychange', () => renderVision());
@@ -713,13 +744,37 @@ $('signs').addEventListener('click', e => { const b = e.target.closest('button')
 $('logFilter').addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; [...$('logFilter').children].forEach(x => x.setAttribute('aria-pressed', x === b)); logFilter = b.textContent; renderLog(); });
 $('cmdIn').addEventListener('keydown', e => { if (e.key === 'Enter') A.sendCmd(); });
 
-// клик по кадру камеры — отметить печенье под курсором для привязки (Alt — любое место)
+// клик по кадру: «навести» — ось присоски на точку под курсором; «точка привязки» — отметить
+// печенье для привязки. Alt+клик — отметка без печенья в любом режиме. Режим помним в браузере.
+let clickMode = 'aim', aimBusy = false;
+try { if (localStorage.getItem('clickMode') === 'mark') clickMode = 'mark'; } catch (e) {}
+function renderClickMode() {
+  [...$('clickMode').children].forEach(b => b.setAttribute('aria-pressed', b.dataset.m === clickMode));
+  $('videos').classList.toggle('aim', clickMode === 'aim');
+}
+$('clickMode').addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b) return;
+  clickMode = b.dataset.m; try { localStorage.setItem('clickMode', clickMode); } catch (e2) {}
+  renderClickMode();
+});
+renderClickMode();
+// fx, fy — доли самого кадра: прямоугольник берём у img (полоса подписи над ним не входит),
+// поля object-fit:contain вычитаем
 document.querySelectorAll('#videos img').forEach(img => img.addEventListener('click', e => {
   const cam = img.closest('figure').dataset.cam, r = img.getBoundingClientRect();
   const iw = img.naturalWidth || 16, ih = img.naturalHeight || 9, sc = Math.min(r.width / iw, r.height / ih);
   const fx = (e.clientX - r.left - (r.width - iw * sc) / 2) / (iw * sc), fy = (e.clientY - r.top - (r.height - ih * sc) / 2) / (ih * sc);
   if (fx < 0 || fx > 1 || fy < 0 || fy > 1) return;
-  api('cam_mark', {cam, fx, fy, free: e.altKey}).catch(() => {});
+  if (clickMode === 'mark' || e.altKey) { api('cam_mark', {cam, fx, fy, free: e.altKey}).catch(() => {}); return; }   // Alt — отметка места без печенья в любом режиме
+  if (!ST.synced) { toast('Нет позы — сначала привязка (SetPos)', 'warn'); return; }
+  if (aimBusy) return;                                  // двойной клик не шлёт вторую команду
+  aimBusy = true;
+  api('aim', {cam, fx, fy}).then(res => {
+    const t = res.target || {};
+    if (t.x != null) target = [t.x, t.y];
+    const how = res.mode === 'via_travel' ? 'через высоту переезда' : 'на этой высоте';
+    toast(`Навожу ${cam}${t.x != null ? `: X ${Math.round(t.x)}, Y ${Math.round(t.y)}` : ''} · ${how}`, 'ok');
+  }).catch(() => {}).finally(() => { aimBusy = false; });
 }));
 
 connectEvents();

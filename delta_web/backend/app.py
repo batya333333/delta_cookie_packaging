@@ -37,7 +37,9 @@ from computer_vision.multi_cam import (ROLES, CamObs, DemoWorld, Fuser, MarkerTr
                                        thumb_score, track_marker)
 # точка привязки камеры; CalPoint — это точка калибровки Z (верх/низ), имена не путать
 from computer_vision.multi_cam import CalPoint as CamPoint
+from computer_vision.multi_cam import _undistort
 from computer_vision.compute_device import detect_devices
+from computer_vision.cup_guide import CupGuideFile, draw_cup_guide, pixel_to_plane
 from computer_vision.hand_cam import HandCam
 from computer_vision.platform_mark import find_mark
 
@@ -77,6 +79,8 @@ class RobotApp:
         self._top_servo_stop = threading.Event()
         # общая отмена всех фоновых движений (доводка, наведение, калибровка): ставится по СТОП/упору
         self._motion_cancel = threading.Event()
+        # отмена парковки по простою: снимает только запуск парковки, другие команды её не сбрасывают
+        self._idle_abort = threading.Event()
         # право на фоновую операцию с движением выдаётся атомарно, до старта потока
         self._op_lock = threading.Lock()
         self._op_name: Optional[str] = None
@@ -122,8 +126,24 @@ class RobotApp:
         self.demo_world: Optional[DemoWorld] = None
         self.cam_marks: dict[str, dict] = {}          # отмеченное печенье по камерам: ждём «схват над ним»
         self.autocal: dict = {"state": "off", "i": 0, "n": 0, "note": ""}     # автопривязка по метке на платформе
-        self.cam_overlay = {"grid": True, "points": True, "others": True}
+        self.cam_overlay = {"grid": True, "points": True, "others": True, "cup": True}
+        # «куда сядет присоска» на камере платформы: модель снимает tools/cup_guide_fit.py
+        self.cup_guide = CupGuideFile(Path(__file__).resolve().parent.parent / "cup_guide.json")
+        self._cup_info: dict[str, dict] = {}          # роль → {clear, seen} с последнего кадра
+        self._aim_marks: dict[str, dict] = {}         # роль → мишень наведения кликом (cmd_aim) на кадре
         self._load_cams()
+
+        # отключение моторов по простою: удержание платформы часами греет моторы
+        self.idle_path = Path(__file__).resolve().parent.parent / "idle.json"
+        self._load_idle()
+        self._idle_last = time.monotonic()            # последнее действие (команда, ход, операция)
+        self._idle_warned = False
+        self._idle_blocked = ""                       # не вышло отключить — ждём действия; текст — почему
+        self._idle_running = False                    # идёт парковка с отключением
+        self._idle_thread: Optional[threading.Thread] = None
+        self._idle_spot_cache: Optional[dict] = None  # где и докуда опустится платформа (для пульта)
+        self._idle_spot_t = 0.0
+        self._idle_err = ""
 
         # калибровка / диагностика
         self._drv_wait: Optional[str] = None
@@ -138,6 +158,8 @@ class RobotApp:
         self._sensor_thread.start()
         self._follow_thread = threading.Thread(target=self._follow_loop, daemon=True)
         self._follow_thread.start()
+        self._idle_loop_thread = threading.Thread(target=self._idle_loop, daemon=True, name="idle")
+        self._idle_loop_thread.start()
         # авто-принятие позы: плечи сдвинули рукой при отпущенных моторах
         self._adopt_timer: Optional[threading.Timer] = None
 
@@ -220,7 +242,9 @@ class RobotApp:
                 self._abort_automation("перезагрузка платы")
         if ev == "stall":
             st = self.link.state
-            self._log("er", f"УПОР: {st.last_stall}. Плата остановила моторы и отводит плечи вверх на {msg.get('retract_deg', '?')}°; синхронизация сброшена")
+            how = ("на подъёме — стоп без отвода (вниз к коробке не отводит)" if msg.get("ascent")
+                   else f"отводит плечи вверх на {msg.get('retract_deg', '?')}°")
+            self._log("er", f"УПОР: {st.last_stall}. Плата остановила моторы, {how}; синхронизация сброшена")
             self.toast(f"Упор! {st.last_stall}. Плечи отведены вверх, нужен SetPos", "crit")
             self._abort_automation("упор")
         elif ev == "desync":
@@ -403,7 +427,7 @@ class RobotApp:
                   simulated=self.link.simulated, connecting=self.connecting,
                   ready=self.link.ready.is_set(), pick_state=self.picker.state,
                   auto_mode=self.auto_cfg.mode, sent=self.auto.sent_count,
-                  cycles=self.picker.cycles_done, follow=self.follow)
+                  cycles=self.picker.cycles_done, follow=self.follow, idle=self._idle_json())
         return st
 
     def ports(self) -> list[dict]:
@@ -558,6 +582,7 @@ class RobotApp:
             th = getattr(self, "_hand_auto_thread", None)
             if th is not None and th.is_alive():
                 raise CommandError("Автодоводка ещё останавливается — подожди секунду")
+            self._idle_refuse()
             self._hand_auto_stop.clear()
             self._motion_cancel.clear()
             self.hand_auto.update(on=True, state="search", gain=1.0, miss=None, note="")
@@ -876,7 +901,10 @@ class RobotApp:
         fn: Optional[Callable[[dict], dict]] = getattr(self, "cmd_" + action, None)
         if fn is None:
             raise CommandError(f"Неизвестное действие: {action}")
-        return fn(args or {}) or {}
+        args = args or {}
+        if action not in self.IDLE_QUIET and not (action == "idle" and not args):
+            self._idle_activity()
+        return fn(args) or {}
 
     # ---------- helpers
     def _num(self, args: dict, key: str, default: Optional[float] = None) -> float:
@@ -969,6 +997,7 @@ class RobotApp:
         self._require_connected()
         x, y, z = self._num(a, "x", 0), self._num(a, "y", 0), self._num(a, "z", self.link.state.z_home)
         self._check_point(x, y, z)
+        self._idle_refuse()
         self.link.setpos(x, y, z, wait=0)
         self._motion_cancel.clear()               # новая синхронизация — старая отмена не действует
         return {}
@@ -1103,6 +1132,7 @@ class RobotApp:
     def _abort_automation(self, why: str) -> None:
         """После СТОП/упора/рассинхрона/перезагрузки никакая автоматика продолжать не должна."""
         self._motion_cancel.set()
+        self._idle_abort.set()
         try:
             if self.auto_cfg.mode != "off":
                 self.auto_cfg.mode = "off"
@@ -1136,6 +1166,45 @@ class RobotApp:
 
     def _cancelled(self) -> bool:
         return self._motion_cancel.is_set()
+
+    def _restore_cfg(self, floor0: Optional[float], feed0: Optional[float], ramp0: Optional[int], what: str) -> bool:
+        """
+        Вернуть защиту пола и подачу/разгон одной командой и дождаться config_ok с ними. После упора плата
+        ≈1,7 с отводит плечи и на config отвечает BUSY_STALL — повторяем ≈4 с. Ждём сном, не отменой: и после СТОП.
+        """
+        link, st = self.link, self.link.state
+        want: dict = {"type": "config"}
+        if floor0 is not None:
+            want["floor"] = float(floor0)
+        if feed0:
+            want["feed"] = round(float(feed0), 1)
+        if ramp0:
+            want["ramp"] = int(ramp0)
+        if len(want) == 1:
+            return True
+
+        def bad() -> list:
+            out = []
+            if "floor" in want and abs(float(st.floor_mm) - want["floor"]) >= 0.6:
+                out.append(f"защита пола осталась {float(st.floor_mm):.0f} мм")
+            if "feed" in want and abs(float(st.feed) - want["feed"]) >= 0.06:
+                out.append(f"подача {float(st.feed):g} мм/с")
+            if "ramp" in want and int(st.ramp) != want["ramp"]:
+                out.append(f"разгон {int(st.ramp)} мс")
+            return out
+        for _ in range(8):                       # ≈4 с
+            if not link.connected:
+                break
+            link.send(want, with_id=False)
+            t_end = time.monotonic() + 0.5
+            while time.monotonic() < t_end and bad():
+                time.sleep(0.05)
+            if not bad():
+                return True
+        lost = ", ".join(bad()) or ("нет связи" if not link.connected else "настройки")
+        self._log("er", f"{what}: {lost} — плата не приняла возврат, верните вручную (не сохраняйте в плату)")
+        self.toast(f"{what}: {lost} — верните вручную", "crit")
+        return False
 
     def cmd_guard(self, a: dict) -> dict:
         """Сторож упора (3.5) и просвет под платформой по дальномеру (3.6)."""
@@ -1231,6 +1300,7 @@ class RobotApp:
         сначала сама поднимается сырым ходом до зоны — одна кнопка вместо трёх.
         """
         self._require_connected()
+        self._idle_refuse()
         st = self.link.state
         if st.moving or st.queue:
             raise CommandError("Робот едет — дождись остановки")
@@ -1260,6 +1330,7 @@ class RobotApp:
     def _sync_by_tof(self, x: float, y: float, clearance: int) -> dict:
         st = self.link.state
         z = round(st.floor_level - clearance, 1)
+        self._idle_refuse()
         self.link.setpos(x, y, z, wait=0)
         self._motion_cancel.clear()
         self._log("ap", f"Привязка по дальномеру: просвет {clearance} мм при уровне пола "
@@ -1597,6 +1668,364 @@ class RobotApp:
         self._emit_state()
         return {}
 
+    # ---------- отключение моторов по простою: удержание платформы часами греет моторы
+    IDLE_DEFAULTS = {"on": True, "minutes": 10.0, "park": [-150.0, 100.0]}
+    # опрос, а не действие человека: таймер простоя не сбрасывают (idle без полей — тоже)
+    IDLE_QUIET = frozenset({"ports", "info", "status", "drv", "verify", "cameras", "pixel_to_mm",
+                            "hand_snapshot", "cal_compute"})
+    IDLE_OP = "отключение по простою"
+    IDLE_WARN_S = 60.0           # предупреждение — за столько секунд
+    IDLE_TRAVEL = 320.0          # высота переезда над полом, мм — как у демо и наведения
+    IDLE_CUP = 70.0              # от окошка дальномера до кончика присоски
+    IDLE_TOF_GOAL = 110.0        # спуск до такого просвета: кончик ≈ 40 мм над полом
+    IDLE_MIN_TIP = 30.0          # по модели кончик не ниже этого над полом
+    IDLE_GUARD = 95.0            # защита пола в плате на время спуска
+    IDLE_FLOOR_TOL = 30.0        # на стоянке дальномер должен видеть пол с этим допуском
+    IDLE_TOF_MAX = 160.0         # выше этого просвета не отключаем: отпущенная платформа падает и качается к центру
+    IDLE_MAX_ARM = 75.0          # плечи не круче, как в демо с коробки
+    IDLE_PARK_STEPS = (1.0, 0.85, 0.7, 0.55, 0.4)   # стоянка недостижима — точки ближе к центру по той же прямой
+    IDLE_PAUSE = 1.0             # множитель пауз в потоке (проверка без робота ставит 0)
+
+    def _idle_parse(self, a: dict) -> dict:
+        """Проверить поля настроек простоя; вернуть только заданные."""
+        out: dict = {}
+        if "on" in a:
+            v = a["on"]
+            out["on"] = v.strip().lower() in ("1", "true", "on", "да") if isinstance(v, str) else bool(v)
+        if a.get("minutes") not in (None, ""):
+            m = self._num(a, "minutes")
+            if not 2 <= m <= 120:
+                raise CommandError("Простой до отключения: 2 … 120 мин")
+            out["minutes"] = round(m, 1)
+        if a.get("park") is not None:
+            p = a["park"]
+            if not isinstance(p, (list, tuple)) or len(p) != 2:
+                raise CommandError("Стоянка: нужна пара [x, y]")
+            try:
+                x, y = (float(str(v).replace(",", ".")) for v in p)
+            except ValueError:
+                raise CommandError(f"Стоянка: некорректные числа {p}")
+            if not (abs(x) <= 400 and abs(y) <= 400):
+                raise CommandError("Стоянка: X и Y в пределах ±400 мм")
+            out["park"] = [round(x, 1), round(y, 1)]
+        return out
+
+    def _load_idle(self) -> None:
+        """idle.json; нет файла или поле битое — значение по умолчанию."""
+        self.idle_cfg = json.loads(json.dumps(self.IDLE_DEFAULTS))
+        try:
+            data = json.loads(self.idle_path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(data, dict):
+            return
+        for k in ("on", "minutes", "park"):
+            if k in data:
+                try:
+                    self.idle_cfg.update(self._idle_parse({k: data[k]}))
+                except Exception:
+                    pass
+
+    def _save_idle(self) -> None:
+        try:
+            tmp = self.idle_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.idle_cfg, ensure_ascii=False, indent=1), encoding="utf-8")
+            tmp.replace(self.idle_path)
+        except Exception as exc:
+            self._log("wa", f"Настройки простоя не сохранились: {exc}")
+
+    def cmd_idle(self, a: dict) -> dict:
+        """Отключение моторов по простою: on, minutes (2…120), park [x, y]. Без полей — прочитать,
+        snooze — «я здесь» (сбрасывает отсчёт, как любое действие)."""
+        upd = self._idle_parse(a)
+        if upd:
+            new = dict(self.idle_cfg, **upd)
+            spot = self._idle_spot(new["park"]) if "park" in upd else None
+            if "park" in upd and spot is None and self.link.state.floor_level > 0:
+                raise CommandError(f"Стоянка ({new['park'][0]:+.0f}, {new['park'][1]:+.0f}) и точки ближе к центру "
+                                   f"недостижимы на высоте переезда (плечи ≤ {self.IDLE_MAX_ARM:.0f}°)")
+            self.idle_cfg = new
+            self._save_idle()
+            self._idle_spot_cache, self._idle_spot_t = self._idle_spot(), time.monotonic()
+            c = self.idle_cfg
+            self._log("ap", f"Простой: {'отключать' if c['on'] else 'не отключать'} моторы, {c['minutes']:g} мин, "
+                            f"стоянка ({c['park'][0]:+.0f}, {c['park'][1]:+.0f})")
+            sp = self._idle_spot_cache
+            if c["on"] and sp and not sp["ok"]:
+                self.toast(f"На стоянке ({sp['x']:+.0f}, {sp['y']:+.0f}) платформу не опустить ниже ≈{sp['h']} мм над полом "
+                           f"(плечи ≤ {self.IDLE_MAX_ARM:.0f}°) — моторы по простою отключаться не будут: "
+                           f"отпущенная платформа упадёт и качнётся к центру", "warn")
+        self._emit_state()
+        return self._idle_json()
+
+    def _idle_spot(self, park=None) -> Optional[dict]:
+        """
+        Где парковаться перед отключением: стоянка или точки ближе к центру по той же прямой, досягаемые
+        на высоте переезда. Для каждой — докуда модель пускает вниз (плечи ≤ IDLE_MAX_ARM, кончик не ниже
+        IDLE_MIN_TIP над полом). Первая, где окошко дальномера опустится до IDLE_TOF_MAX над полом (ok);
+        иначе — первая досягаемая (с ней отключение откажет). None — пол не задан или не достать.
+        """
+        fl = float(self.link.state.floor_level or 0.0)
+        if fl <= 0:
+            return None
+        px, py = park or self.idle_cfg["park"]
+        z_travel, z_cap = fl - self.IDLE_TRAVEL, fl - (self.IDLE_CUP + self.IDLE_MIN_TIP)
+        first = None
+        for f in self.IDLE_PARK_STEPS:
+            x, y = round(px * f, 1), round(py * f, 1)
+            if not self._arm_ok(x, y, z_travel, self.IDLE_MAX_ARM):
+                continue
+            z = z_travel
+            while z + 5.0 <= z_cap and self._arm_ok(x, y, z + 5.0, self.IDLE_MAX_ARM):
+                z += 5.0
+            spot = {"x": x, "y": y, "z": z, "h": round(fl - z), "ok": fl - z <= self.IDLE_TOF_MAX}
+            if spot["ok"]:
+                return spot
+            first = first or spot
+        return first
+
+    def _idle_touch(self, now: Optional[float] = None) -> None:
+        self._idle_last = time.monotonic() if now is None else now
+        self._idle_warned = False
+        self._idle_blocked = ""
+
+    def _idle_activity(self) -> None:
+        """Команда из пульта: человек рядом — отсчёт заново, начатое отключение — отменить."""
+        self._idle_touch()
+        if self._idle_running:
+            self._idle_abort.set()
+            self._motion_cancel.set()
+
+    def _idle_refuse(self) -> None:
+        """Команды, снимающие отмену (_motion_cancel.clear), во время парковки не пускаем: отключение не отменилось бы."""
+        if self._idle_running:
+            raise CommandError("Идёт отключение по простою — оно отменено, подожди пару секунд")
+
+    def _idle_busy(self) -> bool:
+        """Робот в деле: ход, очередь, операция, цикл захвата, авто-режим, доводка — отсчёт стоит на нуле."""
+        st = self.link.state
+        return bool(st.moving or st.queue > 0 or self._op_name or self.picker.is_busy() or self.hand.busy
+                    or self.hand_auto.get("on") or self.top_servo.get("on") or self.auto_cfg.mode != "off")
+
+    def _idle_status(self, now: Optional[float] = None) -> tuple:
+        """(phase, left_s, note): idle — идёт отсчёт, warned — меньше минуты, sleeping — паркую, off — не считает."""
+        if self._idle_running:
+            return "sleeping", None, "паркую платформу и отключаю моторы"
+        c, st = self.idle_cfg, self.link.state
+        if not c["on"]:
+            return "off", None, "выключено"
+        if not self.link.connected:
+            return "off", None, "нет связи"
+        if not st.motors_held:
+            return "off", None, "моторы отпущены"
+        if self._idle_blocked:
+            return "off", None, f"не отключил: {self._idle_blocked} — ждёт любого действия"
+        now = time.monotonic() if now is None else now
+        left = max(0.0, float(c["minutes"]) * 60.0 - (now - self._idle_last))
+        return ("warned" if left <= self.IDLE_WARN_S else "idle"), round(left), ""
+
+    def _idle_json(self) -> dict:
+        c = self.idle_cfg
+        phase, left, note = self._idle_status()
+        return {"on": c["on"], "minutes": c["minutes"], "park": c["park"], "left_s": left, "phase": phase,
+                "note": note, "spot": self._idle_spot_cache, "tof_max": self.IDLE_TOF_MAX}
+
+    def _idle_tick(self, now: Optional[float] = None) -> None:
+        """Раз в секунду: отсчёт, предупреждение за минуту, по нулю — парковка и отключение."""
+        if self._idle_running:
+            return
+        now = time.monotonic() if now is None else now
+        if self._idle_busy():
+            self._idle_touch(now)
+        phase, left, _ = self._idle_status(now)
+        if phase == "off":
+            self._idle_last, self._idle_warned = now, False      # не считаем; после включения — полный срок
+            return
+        if left <= self.IDLE_WARN_S and not self._idle_warned:
+            self._idle_warned = True
+            # опоздали с предупреждением (поток стоял) — минута после него всё равно будет
+            total = float(self.idle_cfg["minutes"]) * 60.0
+            self._idle_last = max(self._idle_last, now - (total - self.IDLE_WARN_S))
+            self._log("wa", "Простой: через минуту моторы отключатся — любое действие отменит")
+            self.toast("Через минуту моторы отключатся по простою — любое действие отменит", "warn")
+            return
+        if left <= 0:
+            self._idle_fire()
+
+    def _idle_fire(self) -> None:
+        try:
+            self._begin_op(self.IDLE_OP)
+        except CommandError:
+            self._idle_touch()                   # робот заняли в ту же секунду — значит, не простой
+            return
+        self._idle_abort.clear()                 # единственное место, где отмена парковки снимается
+        self._idle_running = True
+        self._log("ap", f"Простой {self.idle_cfg['minutes']:g} мин: паркую платформу и отключаю моторы")
+        t = threading.Thread(target=self._idle_worker, daemon=True, name="idle-off")
+        self._idle_thread = t
+        try:
+            t.start()
+        except BaseException:
+            self._idle_running = False
+            self._end_op(); raise
+        self._emit_state()
+
+    def _idle_wait(self, s: float) -> None:
+        self._idle_abort.wait(s * self.IDLE_PAUSE)
+
+    def _idle_tof(self, n: int = 7) -> int:
+        """Медиана дальномера за n замеров; −1 — не видит."""
+        v = []
+        for _ in range(n):
+            if self.link.state.tof_ok and self.link.state.tof_mm > 0:
+                v.append(int(self.link.state.tof_mm))
+            self._idle_wait(0.07)
+        return sorted(v)[len(v) // 2] if v else -1
+
+    def _idle_worker(self) -> None:
+        """
+        Парковка перед отключением: строго вверх до высоты переезда → на стоянку → дальномер видит там пол →
+        вниз по дальномеру до ≈ IDLE_TOF_GOAL (защита пола в плате — IDLE_GUARD, проверка на упор) →
+        плата сбрасывает синхронизацию (stop) → моторы отпущены. Любое сомнение — моторы не отключаем.
+        """
+        link = self.link
+        st = link.state
+        lim = self.IDLE_MAX_ARM
+        floor0, feed0, ramp0 = float(st.floor_mm or 0.0), float(st.feed or 0.0), int(st.ramp or 0)
+        stalls0, floor_ev0 = int(st.stalls or 0), st.last_floor
+        guard_set = speed_set = off = False
+        why = ""
+
+        def ok_at(x, y, z):
+            return self._arm_ok(x, y, z, lim)
+
+        def check():
+            if self._idle_abort.is_set() or self._cancelled():
+                raise CommandError("прервано")
+
+        def restore():
+            nonlocal guard_set, speed_set
+            if guard_set or speed_set:
+                g, s = guard_set, speed_set
+                guard_set = speed_set = False
+                self._restore_cfg(floor0 if g else None, feed0 if s else None, ramp0 if s else None, "Простой")
+        try:
+            no = ("нет связи" if not link.connected else "нет позы" if not st.synced else
+                  "нет дальномера" if not st.tof_ok else "не задан уровень пола" if st.floor_level <= 0 else "")
+            if no:
+                raise CommandError(f"{no} — моторы не отключены, отключите сами, отведя платформу с коробки")
+            fl = float(st.floor_level)
+            z_travel = fl - self.IDLE_TRAVEL
+            z_cap = fl - (self.IDLE_CUP + self.IDLE_MIN_TIP)          # ниже модель не пускает: кончик ≥ 30 мм над полом
+            spot = self._idle_spot()
+            self._idle_spot_cache = spot
+            px, py = self.idle_cfg["park"]
+            if spot is None:
+                raise CommandError(f"стоянка ({px:+.0f}, {py:+.0f}) и точки ближе к центру недостижимы на высоте переезда")
+            x, y = spot["x"], spot["y"]
+            if not spot["ok"]:
+                raise CommandError(f"на стоянке ({x:+.0f}, {y:+.0f}) платформу не опустить ниже ≈{spot['h']} мм над полом "
+                                   f"(плечи ≤ {lim:.0f}°): отпущенная, она упадёт и качнётся к центру")
+            link.speed(None, max(feed0, 30.0), ramp=600)               # медленнее 30 мм/с драйверы теряют ход
+            speed_set = True
+            self._lift_to(z_travel, ok_at, "Подъём перед стоянкой")
+            check()
+            self._go_flat(x, y, z_travel, "Переезд на стоянку", ok_at=ok_at)
+            self._idle_wait(0.5)
+            check()
+            t = self._idle_tof(7)
+            expect = fl - link.state.z
+            if t < 0 or abs(t - expect) > self.IDLE_FLOOR_TOL:
+                raise CommandError(f"под стоянкой ({x:+.0f}, {y:+.0f}) не пол: дальномер {t if t >= 0 else 'не видит'}, "
+                                   f"ждал ≈{expect:.0f} мм (коробка?) — платформа осталась на высоте переезда")
+            link.send({"type": "config", "floor": self.IDLE_GUARD}, with_id=False)
+            guard_set = True
+            self._idle_wait(0.3)
+            link.speed(None, 30.0, ramp=600)                           # под защитой медленно: плата видит пол с опозданием
+            z = link.state.z
+            for margin in (15.0, 3.0):
+                check()
+                want = min(z + max(0.0, t - self.IDLE_TOF_GOAL - margin), z_cap)
+                while want > z + 2 and not ok_at(x, y, want):
+                    want -= 5.0
+                if want <= z + 2:
+                    break
+                t_before, dz = t, want - z
+                self._go_flat(x, y, want, "Спуск к полу", ok_at=ok_at)
+                z = want
+                self._idle_wait(0.4)
+                t = self._idle_tof(9)
+                if t < 0:
+                    self._go_flat(x, y, z_travel, "Вверх: дальномер пропал")
+                    raise CommandError("на спуске пропал дальномер — вернул на высоту переезда")
+                if dz > 5 and (t_before - t) < 0.5 * dz:
+                    self._go_flat(x, y, z_travel, "Вверх после упора")
+                    raise CommandError(f"упор на спуске: ход {dz:.0f} мм, дальномер {t_before}→{t} — вернул на высоту переезда")
+            if t > self.IDLE_TOF_MAX:
+                raise CommandError(f"опустил только до {t} мм над полом (отключаю не выше {self.IDLE_TOF_MAX:.0f}): "
+                                   f"отпущенная платформа упадёт")
+            restore()
+            check()
+            st2 = link.state                     # последняя проверка: робот не заняли, пока парковались
+            if (self._idle_abort.is_set() or self.picker.is_busy() or self.auto_cfg.mode != "off"
+                    or self.hand_auto.get("on") or self.hand.busy or self.top_servo.get("on")
+                    or st2.moving or st2.queue > 0):
+                self._idle_abort.set()
+                raise CommandError("прервано")
+            link.stop()              # плата сама сбросит синхронизацию: иначе её сверка с дальномером поднимет тревогу, когда платформа осядет
+            self._idle_wait(0.3)
+            link.enable_motors(False)
+            st.synced = False
+            off = True
+            msg = ("Моторы отключены по простою (платформа опущена к полу в парковке). "
+                   "Чтобы продолжить: «Включить моторы» → «Поза по камерам»")
+            self._log("ap", msg + f" · стоянка ({x:+.0f}, {y:+.0f}), дальномер {t} мм")
+            self.toast(msg, "warn")
+        except Exception as exc:
+            text = str(exc)
+            stalled = int(st.stalls or 0) > stalls0 or link.last_error in ("STALL", "TOF_DESYNC")
+            if stalled or st.last_floor != floor_ev0:      # раньше отмены: упор сам ставит отмену
+                why = (f"упор при парковке ({st.last_stall or st.last_floor})" if stalled
+                       else f"защита по просвету при парковке ({st.last_floor})").replace(" — ", ", ")
+                why += " — моторы не отключены" + ("" if st.synced else ", нужен SetPos")
+                self._log("wa", f"Отключение по простою: {why}")
+                self.toast(f"Отключение по простою: {why}", "crit")
+            elif self._idle_abort.is_set() or self._cancelled():
+                why = ""
+                self._log("wa", f"Отключение по простою отменено ({text}) — моторы включены")
+                self.toast("Отключение по простою отменено — моторы включены", "warn")
+            else:
+                why = text if "моторы не отключены" in text else text + " — моторы не отключены"
+                self._log("wa", f"Отключение по простою: {why}")
+                self.toast(f"Отключение по простою: {why}", "warn")
+        finally:
+            try:
+                restore()
+            except Exception:
+                pass
+            self._idle_touch()                   # отключил (считать нечего) или отменили — отсчёт заново
+            if why and not off:
+                self._idle_blocked = why.split(" — ")[0]   # не вышло — до следующего действия не пытаемся снова
+            self._end_op()
+            self._idle_running = False           # последним: до этого тик не запустит отключение второй раз
+            self._emit_state()
+
+    def _idle_loop(self) -> None:
+        while not self._bg_stop.wait(1.0):
+            try:
+                ph0 = self._idle_status()[0]
+                self._idle_tick()
+                if time.monotonic() - self._idle_spot_t > 5.0:
+                    self._idle_spot_cache, self._idle_spot_t = self._idle_spot(), time.monotonic()
+                ph, left, _ = self._idle_status()
+                if ph != ph0 or (left is not None and left <= 125):
+                    self._emit_state()
+                self._idle_err = ""
+            except Exception as exc:
+                if str(exc) != self._idle_err:
+                    self._idle_err = str(exc)
+                    self._log("er", f"Простой: {exc}")
+
     # ---------- калибровка
     def cmd_cal_jog(self, a: dict) -> dict:
         """Джог импульсами мимо кинематики: motor 0 = все три (чистый Z), 1..3 — одно плечо."""
@@ -1773,7 +2202,7 @@ class RobotApp:
         # каждая часть читается сама по себе: кривая запись не должна ронять запуск пульта
         v = data.get("vision") if isinstance(data.get("vision"), dict) else {}
         defaults = dict(self.vision_cfg)
-        for k in ("cams", "model", "conf", "device", "res", "imgsz", "cam_h"):
+        for k in ("cams", "model", "conf", "device", "res", "imgsz", "cam_h", "imgsz_roles"):
             if k in v:
                 self.vision_cfg[k] = v[k]
         try:
@@ -1788,6 +2217,12 @@ class RobotApp:
                 self.vision_cfg[k] = defaults.get(k, fallback[k])
         if self.vision_cfg.get("imgsz") not in self.IMGSZ_CHOICES:
             self.vision_cfg["imgsz"] = fallback["imgsz"]
+        # свой размер кадра для сети у отдельной камеры: B на платформе видит печенье вблизи и
+        # крупно — при 1280 крупное теряется, при 640 находится (замер 2026-10-07)
+        roles = self.vision_cfg.get("imgsz_roles")
+        self.vision_cfg["imgsz_roles"] = ({str(r): int(x) for r, x in roles.items()
+                                           if str(r) in ROLES and int(x) in self.IMGSZ_CHOICES}
+                                          if isinstance(roles, dict) else {})
         if self.vision_cfg.get("res") not in self.RES_CHOICES:
             self.vision_cfg["res"] = "1920x1080"
         for k in ("model", "device"):
@@ -1811,7 +2246,8 @@ class RobotApp:
                 self.cam_overlay[k] = bool(val)
 
     def _save_cams(self) -> None:
-        data = {"vision": {k: self.vision_cfg.get(k) for k in ("cams", "model", "conf", "device", "res", "imgsz", "cam_h")},
+        data = {"vision": {k: self.vision_cfg.get(k) for k in ("cams", "model", "conf", "device", "res", "imgsz", "cam_h",
+                                                                "imgsz_roles")},
                 "roles": self.cam_roles,
                 "maps": {r: m.to_dict() for r, m in sorted(self.cam_maps.items()) if m.points or m.thumb},
                 "overlay": self.cam_overlay}
@@ -1874,7 +2310,8 @@ class RobotApp:
                     eng = VisionEngine(VisionConfig(
                         camera_index=idx, model_size=cfg["model"], conf=cfg["conf"],
                         camera_height_mm=cfg["cam_h"], demo_mode=cfg["demo"], device=cfg["device"],
-                        frame_width=w, frame_height=h, imgsz=cfg["imgsz"], iou=0.5, tracker="bytetrack.yaml", name=role,
+                        frame_width=w, frame_height=h, imgsz=int((cfg.get("imgsz_roles") or {}).get(role, cfg["imgsz"])),
+                        iou=0.5, tracker="bytetrack.yaml", name=role,
                         threaded=True, preview_width=PREVIEW_W, show_tracker_panel=False, draw_hud=False,
                         demo_source=(lambda W, H, r=role: world.frame(r, W, H)) if world else None))
                     engines[role] = eng
@@ -2173,12 +2610,34 @@ class RobotApp:
 
     def _apply_maps(self) -> None:
         """Привязки → движкам (пиксель → мм) и веса камер → слиянию."""
+        g = self.cup_guide.get()
         for role, e in list(self.engines.items()):
             pm = self._map(role)
             pm.set_frame(*e.frame_size)
+            if g is not None and role == g.role and not pm.ok:
+                # камера на платформе: постоянной привязки нет — мм по модели присоски от текущей позы и дальномера
+                e.mapper = (lambda px, py, r=role, w=e.frame_size: self._platform_mm(r, px, py, w))
+                self.fuser.set_sigma(role, self.PLATFORM_SIGMA_MM)
+                self.fuser.set_footprint(role, [])
+                continue
             e.mapper = pm.to_robot
             self.fuser.set_sigma(role, pm.sigma())
             self.fuser.set_footprint(role, pm.footprint(*e.frame_size) if pm.ok else [])
+
+    PLATFORM_SIGMA_MM = 6.0         # камера на платформе: модель присоски ±4 мм в снятом диапазоне дальномера
+
+    def _platform_mm(self, role: str, px: float, py: float, size) -> Optional[tuple]:
+        """Пиксель кадра камеры на платформе → мм робота (как клик-наведение). Нет позы, едем, нет дальномера,
+        ближе снятого диапазона — None: на ходу поза в состоянии — цель, а не факт."""
+        st = self.link.state
+        if not st.synced or st.moving or st.queue:
+            return None
+        try:
+            W, H = size
+            q = self._aim_point(role, px / float(W), py / float(H), {})
+        except Exception:
+            return None
+        return (round(q["sx"], 1), round(q["sy"], 1))
 
     def _draw_cam_overlay(self, role: str, img, s: float, others: list) -> None:
         ov = self.cam_overlay
@@ -2190,6 +2649,55 @@ class RobotApp:
             cv2.circle(img, c, 18, (0, 0, 0), 4, cv2.LINE_AA)
             cv2.circle(img, c, 18, (0, 240, 255), 2, cv2.LINE_AA)
             cv2.putText(img, "MARK", (c[0] + 20, c[1] - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 240, 255), 1, cv2.LINE_AA)
+        # камера на платформе: ось присоски и куда она сядет (модель — cup_guide.json)
+        g = self.cup_guide.get() if ov.get("cup", True) else None
+        if g is not None and role == g.role:
+            st = self.link.state
+            tof = float(st.tof_mm) if st.tof_ok and st.tof_mm and st.tof_mm > 0 else None
+            self._cup_info[role] = draw_cup_guide(img, g, tof)
+        else:
+            self._cup_info.pop(role, None)
+        try:
+            self._draw_aim(role, img, s)
+        except Exception:
+            pass                                     # мишень — подсказка, кадр важнее
+
+    def _draw_aim(self, role: str, img, s: float) -> None:
+        """
+        Мишень наведения кликом (cmd_aim): малиновые круг и крест там, куда показали, — пока идёт ход
+        и AIM_MARK_S с после. На камере платформы та же точка поверхности пересчитывается по ходу
+        платформы (модель cup_guide): мишень остаётся на месте в мире, а не в кадре.
+        """
+        m = self._aim_marks.get(role)
+        if not m:
+            return
+        if m["until"] is not None and time.monotonic() > m["until"]:
+            if self._aim_marks.get(role) is m:
+                self._aim_marks.pop(role, None)
+            return
+        H, W = img.shape[:2]
+        p = (m["px"] * s, m["py"] * s)
+        if m.get("w") is not None:
+            g = self.cup_guide.get()
+            if g is None or g.role != role:
+                return
+            st = self.link.state
+            wx, wy, wz = m["w"]
+            q, ok, _ = g.project([[wx - st.x, wy - st.y, st.z - wz]])    # поверхность: Z = −(wz − z)
+            if not ok[0]:
+                return
+            p = (q[0, 0] * W / g.w, q[0, 1] * H / g.h)
+        if not (math.isfinite(p[0]) and math.isfinite(p[1]) and 0 <= p[0] < W and 0 <= p[1] < H):
+            return
+        c = (int(round(p[0])), int(round(p[1])))
+        u = W / 960.0
+        r = max(6, int(round(12 * u)))
+        L = int(round(1.7 * r))
+        t = max(1, int(round(2 * u)))
+        for col, tt in (((0, 0, 0), t + 2), ((255, 0, 255), t)):
+            cv2.circle(img, c, r, col, tt, cv2.LINE_AA)
+            cv2.line(img, (c[0] - L, c[1]), (c[0] + L, c[1]), col, tt, cv2.LINE_AA)
+            cv2.line(img, (c[0], c[1] - L), (c[0], c[1] + L), col, tt, cv2.LINE_AA)
 
     def _check_identity(self) -> None:
         """Не переткнули ли камеры: сравниваем вид каждой с отпечатком, снятым при её привязке."""
@@ -2465,11 +2973,18 @@ class RobotApp:
         m = tuple((p0[j] + p1[j]) / 2.0 for j in range(3))
         return self._flat_path(p0, m, tol, depth + 1) + self._flat_path(m, p1, tol, depth + 1)
 
-    def _go_flat(self, x: float, y: float, z: float, what: str, tol: float = 5.0) -> None:
-        """Ход к точке почти по прямой (см. _flat_path); каждый кусок — отдельный ход с ожиданием."""
+    def _go_flat(self, x: float, y: float, z: float, what: str, tol: float = 5.0,
+                 ok_at: Optional[Callable] = None) -> None:
+        """
+        Ход к точке почти по прямой (см. _flat_path); каждый кусок — отдельный ход с ожиданием.
+        ok_at(x, y, z) — проверить все точки пути заранее: хоть одна мимо — отказ, ничего не тронув.
+        """
         link = self.link
         st = link.state
-        for wx, wy, wz in self._flat_path((st.x, st.y, st.z), (x, y, z), tol):
+        pts = self._flat_path((st.x, st.y, st.z), (x, y, z), tol)
+        if ok_at is not None and not all(ok_at(*q) for q in pts):
+            raise CommandError(f"{what}: путь выходит из досягаемого")
+        for wx, wy, wz in pts:
             if self._cancelled() or not link.connected or not link.state.synced:
                 raise CommandError("прервано")
             if not link.wait_done(link.move(round(wx, 1), round(wy, 1), round(wz, 1)), timeout=60.0):
@@ -2541,6 +3056,7 @@ class RobotApp:
             if problem:
                 raise CommandError(problem)
         if mode != "off":
+            self._idle_refuse()
             self._motion_cancel.clear()
         self.auto_cfg.mode = mode
         self.auto.reset()
@@ -2616,6 +3132,11 @@ class RobotApp:
                 "n": st.get("n", 0), "map": pm.describe(), "handed": handedness(pm),
                 "foot": pm.footprint(*(e.frame_size if e else (pm.w, pm.h))) if pm.ok else [],
                 "mark": self.cam_marks.get(role), "note": self._cam_note.get(role, ""),
+                # подпись «нет привязки» — одна в подписи кадра, а не у каждого печенья на картинке
+                "nomap": bool(e is not None and not pm.ok
+                              and not (self.cup_guide.get() is not None and role == self.cup_guide.get().role)),
+                # присоска: запас кончика над поверхностью (мм) и видна ли мишень — для подписи кадра
+                "cup": self._cup_info.get(role) if e is not None else None,
             })
         return out
 
@@ -3551,6 +4072,7 @@ class RobotApp:
             raise CommandError(f"Метки не сошлись (невязка {rms:.0f} px) — поза по камерам ненадёжна")
         x, y, z = round(float(sol.x[0]), 1), round(float(sol.x[1]), 1), round(st.floor_level - clearance, 1)
         self._check_point(x, y, z)
+        self._idle_refuse()
         self.link.setpos(x, y, z, wait=0)
         self._motion_cancel.clear()
         self._log("ap", f"Поза по камерам: ({x:+.1f}, {y:+.1f}), Z={z} по дальномеру {clearance} мм, "
@@ -3777,6 +4299,234 @@ class RobotApp:
             self.box = {"height": h, "corners": corners, "x": [min(xs), max(xs)], "y": [min(ys), max(ys)]}
         return {"height": h, "corners": corners, "box": getattr(self, "box", None)}
 
+    # ---------- наведение кликом по кадру: присоску — над точкой, на которую показали
+    AIM_TRAVEL_MM = 320.0        # высота переезда над полом — как у демо с коробки
+    AIM_NEAR_MM = 40.0           # ход не дальше этого — на той же высоте, если ещё и …
+    AIM_CLEAR_MM = 40.0          # … кончику присоски до поверхности и до верха коробки не меньше этого
+    AIM_MAX_ARM = 75.0           # плечи не круче, как в демо с коробки
+    AIM_MARK_S = 3.0             # мишень на кадре — столько секунд после хода
+    AIM_COOKIE_MM = 8.0          # верх печенья над крышкой — как в _aim_plane_h
+
+    @staticmethod
+    def _plane_xy(P: np.ndarray, k1: float, W: int, H: int, px: float, py: float,
+                  h: float) -> Optional[tuple[float, float]]:
+        """
+        Пиксель камеры с проекцией P (автопривязка) → (x, y) мм робота на высоте h над полотном.
+        То же, что least_squares по project() в cmd_box_find, но в замкнутом виде: снять дисторсию
+        и обратить гомографию плоскости z = h. None — точка по другую сторону камеры, чем середина
+        рабочей зоны, или обратная проекция не сошлась.
+        """
+        u = _undistort(np.array([[px, py]], float), k1, W, H)[0]
+        M = P[:, [0, 1, 3]].copy()
+        M[:, 2] += h * P[:, 2]
+        try:
+            q = np.linalg.solve(M, np.array([u[0], u[1], 1.0]))
+        except np.linalg.LinAlgError:
+            return None
+        if not np.all(np.isfinite(q)) or abs(q[2]) < 1e-12:
+            return None
+        x, y = float(q[0] / q[2]), float(q[1] / q[2])
+        X = np.array([(x, y, h), (0.0, 0.0, h)])
+        dep = np.c_[X, np.ones(2)] @ P[2]
+        if dep[0] * dep[1] <= 0:
+            return None
+        back = project(P, k1, X[:1], W, H)[0]
+        if not np.all(np.isfinite(back)) or math.hypot(back[0] - px, back[1] - py) > 1.0:
+            return None
+        return x, y
+
+    def _aim_plane_h(self, a: dict, pm: PlaneMap) -> float:
+        """Высота верха печенья для неподвижной камеры: явная → плоскость привязки → коробка + 8 мм."""
+        if a.get("height") not in (None, ""):
+            h = self._num(a, "height")
+        elif abs(pm.plane_h - 8.0) > 0.5:                # привязку пересчитали на другую плоскость (cmd_cam_plane)
+            h = float(pm.plane_h)
+        else:
+            box = getattr(self, "box", None)
+            h = (float(box["height"]) if box else 110.0) + 8.0
+        if not 0 <= h <= 400:
+            raise CommandError("Высота плоскости: 0 … 400 мм")
+        return h
+
+    def _aim_point(self, role: str, fx: float, fy: float, a: dict) -> dict:
+        """
+        Клик по кадру камеры role (fx, fy — доли кадра) → точка поверхности в мм робота:
+        {sx, sy, px, py (пиксель кадра камеры), w (x, y, z поверхности — для камеры на платформе), h, notes}.
+        Камера на платформе: плоскость клика — верх печенья на найденной коробке, если луч попал на неё, иначе
+        по дальномеру (на крышке — верх печенья, на полу — пол); ближе tof_lo — отказ.
+        """
+        st = self.link.state
+        g = self.cup_guide.get()
+        if role == (g.role if g is not None else "B"):
+            # камера на платформе: луч пикселя до поверхности под платформой (Z = −дальномер)
+            if g is None:
+                raise CommandError(f"Нет модели камеры {role} на платформе (cup_guide.json){': ' + self.cup_guide.error if self.cup_guide.error else ''}")
+            tof = float(st.tof_mm) if st.tof_ok and st.tof_mm and st.tof_mm > 0 else None
+            if tof is None:
+                raise CommandError(f"Дальномер не отвечает — без высоты поверхности точку по камере {role} не найти")
+            lo, hi = g.tof_lo, g.tof_hi
+            if lo and tof < lo:
+                # ближе tof_lo модель не подгонялась: у присоски промах ~230 px, мишень посадки на кадре — смесь
+                # (_draw_near), клик по ней по чистой модели дал бы ход до десятков мм
+                raise CommandError(f"Дальномер {tof:.0f} мм — ближе {lo:.0f} мм модель камеры {role} не проверена: "
+                                   f"подними до ≥ {lo:.0f} мм по дальномеру и покажи снова")
+            px, py = fx * g.w, fy * g.h
+            # плоскость клика: дальномер видит только точку под собой, а показать могли на верх печенья на коробке
+            fl, z0 = float(st.floor_level), float(st.z)
+            box = getattr(self, "box", None)
+            bx, by = (box.get("x"), box.get("y")) if box else (None, None)
+            box_h = self._num(a, "box", float(box["height"]) if box else 110.0)
+            lid = fl - z0 - box_h if fl > 0 else None                # крышка под окном дальномера по модели, мм
+            ck = self.AIM_COOKIE_MM
+            notes, depth, xy = [], None, None
+            if a.get("above") not in (None, ""):                     # явно: столько мм над поверхностью под дальномером
+                depth = tof - self._num(a, "above")
+            elif bx and by and lid is not None:                      # коробка найдена: клик по ней — верх печенья
+                q = pixel_to_plane(g, px, py, -(lid - ck))
+                m = 10.0                                             # x/y коробки — центры меток, крышка чуть шире
+                if q is not None and bx[0] - m <= st.x + q[0] <= bx[1] + m and by[0] - m <= st.y + q[1] <= by[1] + m:
+                    depth, xy = lid - ck, q
+                else:                                                # мимо коробки — пол: по дальномеру, если он не на крышке
+                    depth = tof if abs(tof - lid) >= 15 else fl - z0
+            if depth is None:
+                if lid is not None and abs(tof - lid) < 15:          # дальномер видит крышку (или печенье на ней)
+                    depth = tof - ck if tof > lid - ck / 2 else tof
+                else:
+                    depth = tof                                      # пол / неизвестно — плоскость под дальномером
+                    if lid is not None and tof > lid + 15:
+                        notes.append("коробка не найдена, дальномер видит пол — точка по полу; "
+                                     "клик по коробке промахнётся до 10+ см (найди коробку)")
+            if xy is None:
+                xy = pixel_to_plane(g, px, py, -depth)
+            if xy is None:
+                raise CommandError(f"Луч из камеры {role} не попадает на поверхность под платформой — покажи ниже по кадру")
+            if hi and tof > hi:
+                notes.append(f"дальномер {tof:.0f} мм дальше снятого при калибровке ({lo or 0:.0f}…{hi:.0f}) — "
+                             f"точность хуже ±4 мм")
+            sx, sy = float(st.x) + float(xy[0]), float(st.y) + float(xy[1])
+            return {"sx": sx, "sy": sy, "px": px, "py": py, "w": (sx, sy, z0 + depth), "h": None, "notes": notes}
+        # неподвижная камера: пиксель → плоскость верха печенья
+        pm = self._map(role)
+        e = self.engines.get(role)
+        W, H = e.frame_size if e is not None else (pm.w, pm.h)
+        px, py = fx * W, fy * H
+        h = self._aim_plane_h(a, pm)
+        notes = []
+        if pm.proj:
+            xy = self._plane_xy(np.array(pm.proj["P"], float), float(pm.proj["k1"]), W, H, px, py, h)
+        elif pm.ok:
+            xy, h = pm.to_robot(px, py), float(pm.plane_h)
+            notes.append(f"у камеры {role} нет проекции — точка на плоскости привязки ({h:.0f} мм)")
+        else:
+            raise CommandError(f"Камера {role} не привязана")
+        if xy is None:
+            raise CommandError(f"Точку кадра {role} на высоте {h:.0f} мм не решить — покажи ближе к рабочей зоне")
+        return {"sx": float(xy[0]), "sy": float(xy[1]), "px": px, "py": py, "w": None, "h": h, "notes": notes}
+
+    def cmd_aim(self, a: dict) -> dict:
+        """
+        Наведение кликом: ось присоски — над точкой кадра камеры cam (A — сверху, B — на платформе);
+        fx, fy — доли кадра. Рядом (≤ AIM_NEAR_MM) и высоко (кончику до поверхности и до верха коробки
+        ≥ AIM_CLEAR_MM) — на той же высоте; иначе сначала строго вверх до высоты переезда (если ниже),
+        там — к точке, и на ней остаёмся: опускает человек (PageDown). Вниз команда не ходит никогда;
+        каждая точка пути — в зоне и с плечами ≤ AIM_MAX_ARM. Верх коробки — box (по умолчанию
+        найденная cmd_box_find или 110 мм): кончик сбоку от неё ниже верха — тоже через подъём.
+        Необязательно: height — плоскость клика для неподвижной камеры (см. _aim_plane_h); above — для камеры
+        на платформе: клик столько мм над поверхностью под дальномером (без него — по коробке и дальномеру).
+        """
+        self._require_synced()
+        self._require_free()
+        role = self._role_arg(a)
+        fx, fy = self._num(a, "fx"), self._num(a, "fy")
+        if not (0 <= fx <= 1 and 0 <= fy <= 1):
+            raise CommandError("fx, fy — доли кадра 0…1")
+        st = self.link.state
+        if st.moving or st.queue:
+            raise CommandError("Робот едет — дождись остановки")
+        fl = float(st.floor_level)
+        if fl <= 0:
+            raise CommandError("Уровень пола не задан — без него высоту переезда не задать")
+        x0, y0, z0 = float(st.x), float(st.y), float(st.z)
+        tp = self._aim_point(role, fx, fy, a)
+        g = self.cup_guide.get()
+        dx, dy, cup = (g.dx, g.dy, -g.tip) if g is not None else (0.0, 0.0, 70.0)
+        tx, ty = round(tp["sx"] - dx, 1), round(tp["sy"] - dy, 1)       # ось присоски — в точку
+        dist = math.hypot(tx - x0, ty - y0)
+        box = getattr(self, "box", None)
+        box_h = self._num(a, "box", float(box["height"]) if box else 110.0)
+        lim = self.AIM_MAX_ARM
+
+        def ok_at(x, y, z):
+            return self._arm_ok(x, y, z, lim)
+
+        def path_ok(p0, p1):
+            return ok_at(*p0) and all(ok_at(*q) for q in self._flat_path(p0, p1))
+
+        tof = float(st.tof_mm) if st.tof_ok and st.tof_mm and st.tof_mm > 0 else None
+        tip_h = fl - z0 - cup                                            # кончик над полом по модели
+        why = []
+        if tof is None:
+            why.append("нет дальномера")
+        elif tof - cup < self.AIM_CLEAR_MM:
+            why.append(f"кончику до поверхности {tof - cup:.0f} мм")
+        if tip_h - box_h < self.AIM_CLEAR_MM:
+            why.append(f"кончик {tip_h - box_h:+.0f} мм к верху коробки")
+        if dist > self.AIM_NEAR_MM:
+            why.append(f"далеко: {dist:.0f} мм")
+        if not why and not path_ok((x0, y0, z0), (tx, ty, z0)):
+            why.append("на этой высоте не достать")
+        z_travel = fl - self.AIM_TRAVEL_MM
+        lift = False
+        if not why:
+            mode, z_move = "same_height", z0
+        else:
+            mode, z_move = "via_travel", min(z0, z_travel)               # выше переезда — там и остаёмся
+            lift = z0 > z_travel + 1
+            if lift and not path_ok((x0, y0, z0), (x0, y0, z_travel)):
+                raise CommandError(f"Из ({x0:+.0f}, {y0:+.0f}) строго вверх до высоты переезда не подняться — "
+                                   f"подними платформу вручную")
+            if not ok_at(tx, ty, z_move):
+                raise CommandError(f"Точка ({tx:+.0f}, {ty:+.0f}) недостижима на высоте {fl - z_move:.0f} мм над полом "
+                                   f"(зона и плечи ≤ {lim:.0f}°)")
+            if not path_ok((x0, y0, z_move), (tx, ty, z_move)):
+                raise CommandError(f"Путь к ({tx:+.0f}, {ty:+.0f}) на высоте {fl - z_move:.0f} мм выходит из досягаемого")
+        notes = tp["notes"]
+        mark = {"px": tp["px"], "py": tp["py"], "w": tp["w"], "until": None}
+        self._begin_op("наведение")
+        self._aim_marks[role] = mark
+        where = "на той же высоте" if mode == "same_height" else \
+            f"через высоту {fl - z_move:.0f} мм над полом ({', '.join(why)})"
+        self._log("ap", f"Наведение по {role}: ({tx:+.1f}, {ty:+.1f}), {dist:.0f} мм, {where}"
+                        + (f" · {'; '.join(notes)}" if notes else ""))
+        if notes:
+            self.toast("Наведение: " + "; ".join(notes), "warn")
+
+        def worker():
+            try:
+                if lift:
+                    self._go_flat(x0, y0, z_travel, "Подъём на высоту переезда", ok_at=ok_at)
+                if dist >= 0.5:
+                    self._go_flat(tx, ty, z_move, "Наведение", ok_at=ok_at)
+                msg = f"Наведено по {role}: ({tx:+.0f}, {ty:+.0f})" + (
+                    "" if mode == "same_height" else f" на высоте {fl - z_move:.0f} мм над полом — дальше вниз вручную")
+                self._log("ap", msg)
+                self.toast(msg, "ok")
+            except Exception as exc:
+                self._log("er", f"Наведение: {exc}")
+                self.toast(f"Наведение: {exc}", "warn" if self._cancelled() else "crit")
+            finally:
+                mark["until"] = time.monotonic() + self.AIM_MARK_S
+                self._end_op()
+                self._emit_state()
+        try:
+            threading.Thread(target=worker, daemon=True, name="aim").start()
+        except BaseException:
+            mark["until"] = time.monotonic()
+            self._end_op(); raise
+        return {"started": True, "target": {"x": tx, "y": ty}, "mode": mode, "z": round(z_move, 1),
+                "dist": round(dist, 1), "why": why, "notes": notes,
+                "surface": {"x": round(tp["sx"], 1), "y": round(tp["sy"], 1), "h": tp["h"]}}
+
     # ---------- демо с коробки: навести на печенье, опуститься по дальномеру, отвезти за край
     def cmd_box_demo(self, a: dict) -> dict:
         """
@@ -3973,8 +4723,7 @@ class RobotApp:
                 try:
                     if vac:
                         link.vacuum(False)
-                    set_floor(floor0)
-                    link.speed(None, feed0 or None, ramp=ramp0 or None)
+                    self._restore_cfg(floor0, feed0, ramp0, "Демо")
                 except Exception:
                     pass
                 self._end_op()
@@ -4162,8 +4911,7 @@ class RobotApp:
                         self._log("er", f"Калибровка над коробкой: расчёт по снятому не удался: {e2}")
             finally:
                 try:
-                    set_floor(floor0)
-                    link.speed(None, feed0 or None, ramp=ramp0 or None)
+                    self._restore_cfg(floor0, feed0, ramp0, "Калибровка над коробкой")
                 except Exception:
                     pass
                 self._end_op()
@@ -4309,6 +5057,7 @@ class RobotApp:
             raise CommandError(problem)
         if self.picker.is_busy():
             raise CommandError("Предыдущий цикл захвата ещё не завершён")
+        self._idle_refuse()
         self._motion_cancel.clear()
         if not self.picker.start(d.x_mm, d.y_mm, d.id):
             raise CommandError("Команда захвата не ушла")

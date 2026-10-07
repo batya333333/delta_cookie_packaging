@@ -80,6 +80,7 @@ input,select{font:inherit}
 .pill .dot{width:8px;height:8px;border-radius:50%;background:var(--faint)}
 .pill.ok .dot{background:var(--ok)} .pill.warn .dot{background:var(--warn)} .pill.crit .dot{background:var(--crit)} .pill.acc .dot{background:var(--accent)}
 .pill b{color:var(--text);font-weight:600}
+.pill.idle{cursor:pointer;color:var(--text)} .pill.idle b:empty,.pill[hidden]{display:none}
 .topbar .grow{flex:1}
 .stop{background:var(--crit);color:#fff;border:0;border-radius:var(--r);padding:0 22px;height:38px;font-weight:700;letter-spacing:.06em;cursor:pointer;box-shadow:0 0 0 3px var(--crit-soft);flex-shrink:0}
 .stop:hover{filter:brightness(1.08)}
@@ -178,7 +179,8 @@ kbd{font-family:"IBM Plex Mono",monospace;font-size:11px;background:var(--sunk);
 .res b{color:var(--text)}
 
 /* зрение */
-.video{position:relative;background:#0b0d16;border-radius:var(--r);overflow:hidden;aspect-ratio:11/6;border:1px solid var(--line);min-height:240px}
+.video{position:relative;background:var(--raised);border-radius:var(--r);overflow:hidden;border:1px solid var(--line);display:flex;flex-direction:column;min-width:0}
+.video .vbox{position:relative;background:#0b0d16;aspect-ratio:11/6;min-height:240px}   /* сам кадр; подписи — в полосе над ним */
 .video img{width:100%;height:100%;object-fit:contain;display:block}
 .video img[hidden]{display:none}
 .video .off{position:absolute;inset:0;display:grid;place-items:center;color:#5b6873;font-size:14px;background:#0b0d16;text-align:center;padding:20px}
@@ -261,15 +263,23 @@ kbd{font-family:"IBM Plex Mono",monospace;font-size:11px;background:var(--sunk);
 .sensor .state{align-self:flex-start}
 
 /* ── две верхние камеры ── */
-.videos{display:grid;grid-template-columns:1fr 1fr;gap:8px}
-.videos.one,.videos.solo-A,.videos.solo-B{grid-template-columns:1fr}
+.videos{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px}
+.videos.one,.videos.solo-A,.videos.solo-B{grid-template-columns:minmax(0,1fr)}
+@media (max-width:600px){.videos{grid-template-columns:minmax(0,1fr)}}   /* телефон: камеры друг под другом */
 .videos.one figure[data-cam="B"],.videos.solo-A figure[data-cam="B"],.videos.solo-B figure[data-cam="A"]{display:none}
-.videos .video{aspect-ratio:16/9;min-height:0;margin:0}
-.videos .video img{cursor:crosshair}
-.video figcaption{position:absolute;left:8px;top:8px;right:8px;display:flex;gap:6px;align-items:center;font:12px/1.3 "IBM Plex Mono",monospace;color:#c8d3dc;pointer-events:none;z-index:2;min-width:0}
-.video .vcap{background:rgba(8,10,22,.72);padding:2px 7px;border-radius:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;font-variant-numeric:tabular-nums}
-.video .vcap.warn{color:#f3c06b}
-.video .vsolo{pointer-events:auto;margin-left:auto;background:rgba(8,10,22,.72);color:#c8d3dc;border:0;border-radius:4px;cursor:pointer;padding:2px 8px;font-size:13px}
+.videos .video{margin:0}
+.videos .video .vbox{aspect-ratio:16/9;min-height:0}
+.videos .video img{cursor:cell}                    /* «точка привязки» */
+.videos.aim .video img{cursor:crosshair}           /* «навести» */
+/* полоса подписи над кадром: одна строка, полный текст — в подсказке */
+.video figcaption{display:flex;gap:6px;align-items:center;min-width:0;min-height:32px;padding:5px 6px 5px 8px;border-bottom:1px solid var(--line);font:12px/1.3 "IBM Plex Mono",monospace;color:var(--muted)}
+.video figcaption .camtag{flex:0 0 auto}
+.video .vcap{flex:1 1 auto;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums}
+.video .vcap.warn{color:var(--warn)}
+.video .vnote{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--warn);background:var(--warn-soft);border-radius:4px;padding:1px 6px;font-size:11px}
+.video .vnote[hidden]{display:none}
+.video .vsolo{flex:0 0 auto;margin-left:auto;background:var(--sunk);color:var(--text);border:1px solid var(--line-strong);border-radius:4px;cursor:pointer;padding:1px 8px;font-size:13px;line-height:1.3}
+.video .vsolo:hover{background:var(--line)}
 .camtag{display:inline-grid;place-items:center;min-width:20px;height:20px;padding:0 5px;border-radius:4px;font:700 12px "IBM Plex Mono",monospace;color:#0b0d16}
 .camtag.cA{background:var(--cam-a)}.camtag.cB{background:var(--cam-b)}.camtag.cC{background:#8fe07a}
 .camtag.off{background:none;color:var(--faint);box-shadow:inset 0 0 0 1px var(--line-strong)}
