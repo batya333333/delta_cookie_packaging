@@ -328,3 +328,13 @@ details.pts .tscroll{max-height:260px;overflow:auto;margin-top:6px}
 .field select.camsel{width:230px}
 #resSel{width:118px}
 #imgszSel{width:80px}
+
+/* уборка печенья (вкладка «Зрение»): одна крупная кнопка, скорость в четыре положения, стоп рядом */
+.clean{margin-bottom:12px}
+.clean-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.clean-head h2{margin:0}
+.clean-row{display:flex;flex-wrap:wrap;align-items:stretch;gap:10px;margin:10px 0 8px}
+.clean-go{font-size:15px;padding:12px 18px}
+.clean-go:disabled{opacity:.6;cursor:default}
+.clean-speed{grid-template-columns:repeat(4,1fr);flex:1 1 360px;min-width:0}
+.clean-stop{font-size:15px;font-weight:700;padding:12px 18px}

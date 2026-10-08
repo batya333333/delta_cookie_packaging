@@ -137,6 +137,7 @@ function renderState() {
   $('pModeV').textContent = {off: 'ручной', move: 'ехать к печенью', pick: 'захват'}[st.auto_mode] || 'ручной';
   $('pMode').className = 'pill ' + (st.auto_mode && st.auto_mode !== 'off' ? 'acc' : '');
   renderIdle(st.idle);
+  renderClean(st.clean, conn && st.synced);
   $('blocker').hidden = !conn || st.synced;
   if (!$('blocker').hidden) {
     // подпись — только про то, что происходит сейчас: старое «Поза определена» после новой потери вводило бы в заблуждение
@@ -299,6 +300,7 @@ function fillPick() {
   $('zApp').value = PICK.z_approach; $('zPick').value = PICK.z_pick; $('dropX').value = PICK.drop_x; $('dropY').value = PICK.drop_y;
   $('fwCycleChk').checked = !!PICK.firmware_cycle; $('vacChk').checked = !!PICK.use_vacuum; $('alignChk').checked = !!PICK.align_before_pick;
   $('xyLim').value = AUTO.xy_limit; $('minConf').value = AUTO.min_conf;
+  if (PICK.grip_feed !== undefined) { $('gripFeed').value = PICK.grip_feed; $('gripDwell').value = PICK.grip_dwell_s; $('gripFloor').value = PICK.grip_floor_mm; }
   zPickInfo();
 }
 
@@ -495,6 +497,24 @@ function renderDetTable(rows, on) {
   });
 }
 
+/* Уборка печенья: кнопка, скорость, состояние «убрано / осталось» */
+function renderClean(c, ready) {
+  if (!c || !$('cleanCard')) return;
+  const go = $('cleanGo');
+  go.disabled = !!c.on || !ready;
+  setText(go, c.on ? 'Убираю…' : '▶ Убрать все печенья');
+  go.dataset.t = go.dataset.t || go.title;
+  const t = !ready && !c.on ? 'Нет позы или связи — подожди, пока пульт определит позу' : go.dataset.t;
+  if (go.title !== t) go.title = t;
+  [...$('cleanSpeed').children].forEach(b => b.setAttribute('aria-pressed', String(b.dataset.sp === c.speed)));
+  const left = (c.left == null ? '' : ` · осталось ${c.left}`) + (c.hidden ? ` · скрыто ${c.hidden}` : '') + (c.looking ? ' · отъехал посмотреть' : '');
+  const st = $('cleanState');
+  const text = c.on ? `убираю: убрано ${c.picked}${left}` : (c.msg || (c.left == null ? 'зрение выключено' : `печений на коробке: ${c.left}`));
+  setText(st, text);
+  const cls = 'state num ' + (c.on ? 'acc' : /^остановлено/.test(c.msg || '') ? 'warn' : /^готово/.test(c.msg || '') ? 'ok' : 'mute');
+  if (st.className !== cls) st.className = cls;
+}
+
 /* Цель «ехать»/«захватить»: над печеньем платформа закрывает его от верхней камеры, строка таблицы
    гаснет — цель остаётся здесь, с теми же кнопками. */
 function renderTarget(t, rows) {
@@ -597,7 +617,11 @@ function renderErrs() {
 /* ───────── действия ───────── */
 const A = {
   async toggleConnect() { if (ST.connected) await api('disconnect'); else await api('connect', {port: $('portSel').value, simulate: $('simChk').checked}); },
-  async stop() { await api('stop'); toast('СТОП: очередь очищена, авто-режим выключен. Нужен SetPos.', 'crit'); },
+  async stop() { await api('stop'); toast('СТОП: очередь очищена, авто-режим и уборка выключены. Поза определится сама.', 'crit'); },
+  async cleanStart() {
+    const r = await api('clean', {});
+    toast(`Уборка: печений ${r.left ?? '?'}, скорость ${((r.speeds || {})[r.speed] || [])[1] || r.speed}`, 'ok');
+  },
   async setpos() {
     // не сходится с датчиками — пульт откажет; второе нажатие с теми же числами в течение 10 с —
     // «я точно поставил платформу сюда». Поменял числа — сверка заново
@@ -735,7 +759,7 @@ const A = {
   renderLog, calPreview: debounce(async () => { if (!(CAL.top && CAL.bottom) || !$('dist').value) return; try { CAL = await api('cal_compute', {distance: $('dist').value, z_bottom_abs: $('zabs').value}); renderCal(); } catch (e) { $('calOut').textContent = '⚠ ' + e.message; } }, 400),
   wsPreview, tolInput,
   confInput: debounce(() => { $('confV').textContent = (+$('confRange').value).toFixed(2); api('vision_conf', {conf: $('confRange').value}).catch(() => {}); }, 300),
-  pickParams: debounce(async () => { try { const r = await api('pick_params', {z_approach: $('zApp').value, z_pick: $('zPick').value, drop_x: $('dropX').value, drop_y: $('dropY').value, xy_limit: $('xyLim').value, min_conf: $('minConf').value, use_vacuum: $('vacChk').checked, firmware_cycle: $('fwCycleChk').checked, align_before_pick: $('alignChk').checked}); PICK = r.pick; AUTO = r.auto; zPickInfo(); $('pickHint').className = 'hint'; $('pickHint').textContent = 'Параметры применены. Z захвата больше Z подлёта (меньше Z = выше).'; renderState(); } catch (e) { $('pickHint').className = 'hint crit'; $('pickHint').textContent = e.message; } }, 500),
+  pickParams: debounce(async () => { try { const r = await api('pick_params', {z_approach: $('zApp').value, z_pick: $('zPick').value, drop_x: $('dropX').value, drop_y: $('dropY').value, xy_limit: $('xyLim').value, min_conf: $('minConf').value, use_vacuum: $('vacChk').checked, firmware_cycle: $('fwCycleChk').checked, align_before_pick: $('alignChk').checked, grip_feed: $('gripFeed').value, grip_dwell_s: $('gripDwell').value, grip_floor_mm: $('gripFloor').value}); PICK = r.pick; AUTO = r.auto; zPickInfo(); $('pickHint').className = 'hint'; $('pickHint').textContent = 'Параметры применены. Z захвата больше Z подлёта (меньше Z = выше).'; renderState(); } catch (e) { $('pickHint').className = 'hint crit'; $('pickHint').textContent = e.message; } }, 500),
 };
 function wsPreview() { const x = +$('wx').value || 350, y = +$('wy').value || 350; $('miniBox').setAttribute('x', -x); $('miniBox').setAttribute('y', -y); $('miniBox').setAttribute('width', 2 * x); $('miniBox').setAttribute('height', 2 * y); $('miniT').textContent = `±${x}/${y} · Z ${$('wzmin').value}…${$('wzmax').value}`; }
 function tolInput(el) { $('tolV').textContent = el.value; $('tolD').textContent = (el.value / (ST.steps_per_deg || 8.8888)).toFixed(2); }
@@ -785,6 +809,7 @@ $('stepChips').addEventListener('click', e => { const b = e.target.closest('butt
 $('calStep').addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; [...$('calStep').children].forEach(x => x.setAttribute('aria-pressed', x === b)); calStepN = +b.textContent; });
 $('modelChips').addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; [...$('modelChips').children].forEach(x => x.setAttribute('aria-pressed', x === b)); if (VIS.on) toast('Модель применится при следующем запуске зрения'); });
 $('devChips').addEventListener('click', e => { const b = e.target.closest('button'); if (!b || b.disabled) return; [...$('devChips').children].forEach(x => x.setAttribute('aria-pressed', x === b)); api('vision_device', {key: b.dataset.dev}).catch(() => {}); });
+$('cleanSpeed').addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; api('clean_speed', {speed: b.dataset.sp}).catch(() => {}); });
 $('seg').addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; api('auto_mode', {mode: b.dataset.m}).catch(() => {}); });
 $('signs').addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; const dirs = [...(ST.motor_dir || [-1, -1, -1])]; const i = +b.dataset.m; dirs[i] *= -1; api('dirs', {dirs, save: true}).then(() => toast(`Мотор ${i + 1}: знак ${dirs[i] > 0 ? '+1' : '−1'} · сохранено · нужен SetPos`, 'warn')).catch(() => {}); });
 $('logFilter').addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; [...$('logFilter').children].forEach(x => x.setAttribute('aria-pressed', x === b)); logFilter = b.textContent; renderLog(); });

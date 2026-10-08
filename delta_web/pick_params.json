@@ -9,6 +9,9 @@
  "align_before_pick": false,
  "vacuum_early": true,
  "grip_dwell_s": 0.8,
+ "grip_floor_mm": 80.0,
+ "grip_slow_mm": 30.0,
+ "grip_feed": 15.0,
  "xy_limit_mm": 250.0,
  "min_conf": 0.6,
  "hand": {
@@ -24,5 +27,6 @@
  "top": {
   "v_px_per_mm": null,
   "z_floor": null
- }
+ },
+ "clean_speed": "fast"
 }

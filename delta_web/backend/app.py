@@ -172,6 +172,9 @@ class RobotApp:
         self._board_err: Optional[tuple] = None      # (код ошибки платы, время)
         self._cam_mute: Optional[tuple] = None       # здесь камера A уже спорила зря — не дёргать снова
         self._pose_fails = 0                         # плата подряд не приняла позу — дальше не повторять сам
+        # уборка всех печений (кнопка на вкладке «Зрение»): авто-режим «захват» + скорость + сам заканчивает
+        self.clean: dict = {"on": False, "speed": getattr(self, "_clean_speed0", "mid"), "start": 0, "msg": "",
+                            "idle_since": 0.0, "inv": [], "looks": 0, "look_t": 0.0, "look_xy": None}
         self._pose_again_mon = False                 # отложенная просьба — сверка в покое (без тревог)
         self._pose_monitor_req = False
         self._pose_last_adopt = False                # последняя поза принята adopt (энкодеры не тронуты)
@@ -994,7 +997,7 @@ class RobotApp:
                   ready=self.link.ready.is_set(), pick_state=self.picker.state,
                   auto_mode=self.auto_cfg.mode, sent=self.auto.sent_count,
                   cycles=self.picker.cycles_done, follow=self.follow, idle=self._idle_json(),
-                  pose=self.pose_state)
+                  pose=self.pose_state, clean=self._clean_json())
         return st
 
     def ports(self) -> list[dict]:
@@ -1061,6 +1064,8 @@ class RobotApp:
             data = json.loads(self.params_path.read_text(encoding="utf-8"))
         except Exception:
             return
+        if data.get("clean_speed") in self.CLEAN_SPEEDS:
+            self._clean_speed0 = data["clean_speed"]
         for k in self.PARAM_FIELDS:
             if k in data:
                 setattr(self.pick_cfg, k, data[k])
@@ -1084,6 +1089,7 @@ class RobotApp:
         data["min_conf"] = self.auto_cfg.min_conf
         data["hand"] = dict(self.hand_cfg, auto_action=self.hand_auto["action"])
         data["top"] = {"v_px_per_mm": self.top_servo.get("v_px_per_mm"), "z_floor": self.top_servo.get("z_floor")}
+        data["clean_speed"] = getattr(self, "clean", {}).get("speed", "mid")
         try:
             self.params_path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
         except Exception as exc:
@@ -1732,6 +1738,8 @@ class RobotApp:
             if self.auto_cfg.mode != "off":
                 self.auto_cfg.mode = "off"
                 self._log("ap", f"Авто-режим выключен: {why}")
+            if self.clean.get("on"):
+                self.clean.update(on=False, msg=f"остановлено: {why}")
             if self.picker.is_busy():
                 self.picker.abort(why)
                 self._log("ap", f"Цикл захвата прерван: {why}")
@@ -3234,7 +3242,9 @@ class RobotApp:
                 self._check_identity()
 
             try:
-                message = self.auto.process([d for d in fused if self._auto_ok(d)])
+                pickable = [d for d in fused if self._auto_ok(d)]
+                message = self.auto.process(pickable)
+                self._clean_tick(pickable, now)
             except Exception as exc:
                 message = f"Ошибка авто-режима: {exc}"
                 self.auto_cfg.mode = "off"
@@ -3698,6 +3708,15 @@ class RobotApp:
             new.firmware_cycle = bool(a["firmware_cycle"])
         if "align_before_pick" in a:
             new.align_before_pick = bool(a["align_before_pick"])
+        # касание: последние grip_slow_mm спуска — медленно и с пониженной защитой пола
+        for key, lo, hi, name in (("grip_feed", 3.0, 60.0, "Скорость касания, мм/с"),
+                                  ("grip_dwell_s", 0.0, 5.0, "Выдержка внизу, с"),
+                                  ("grip_floor_mm", 60.0, 100.0, "Защита на касании, мм")):
+            if a.get(key) not in (None, ""):
+                v = self._num(a, key)
+                if not lo <= v <= hi:
+                    raise CommandError(f"{name}: {lo:g} … {hi:g}")
+                setattr(new, key, v)
         xy_limit = self._num(a, "xy_limit") if a.get("xy_limit") not in (None, "") else None
         min_conf = self._num(a, "min_conf") if a.get("min_conf") not in (None, "") else None
         if xy_limit is not None and not (10 <= xy_limit <= 2000):
@@ -3719,6 +3738,179 @@ class RobotApp:
         self._save_params()
         return {"pick": dataclasses.asdict(self.pick_cfg),
                 "auto": {"xy_limit": self.auto_cfg.xy_limit_mm, "min_conf": self.auto_cfg.min_conf}}
+
+    # ---------- уборка всех печений: одна кнопка, скорость, стоп
+    CLEAN_SPEEDS = {                                # (подача мм/с, разгон мс, подпись) — как пресеты в настройках
+        "slow": (40.0, 500, "медленно"), "mid": (80.0, 300, "средне"),
+        "fast": (150.0, 150, "быстро"), "max": (250.0, 100, "очень быстро")}
+    CLEAN_DONE_S = 6.0               # столько секунд у сброса не видно ни одного печенья — уборка закончена
+
+    def _clean_left(self) -> int:
+        """Сколько печений авто-режим ещё возьмёт (без взятых, без зоны сброса, без «не берущихся» мест)."""
+        n = 0
+        for d in self._dets:
+            if not self._auto_ok(d) or self._det_why(d):
+                continue
+            if self.auto.tries_at(d.x_mm, d.y_mm) >= self.auto_cfg.max_tries:
+                continue
+            n += 1
+        return n
+
+    def _clean_json(self) -> dict:
+        c = self.clean
+        hidden = sum(1 for it in c["inv"] if it["state"] == "wait" and time.time() - it["seen"] > 2.0) if c["on"] else 0
+        return {"on": bool(c["on"]), "speed": c["speed"], "picked": max(0, self.picker.cycles_done - int(c["start"])),
+                "left": self._clean_left() if self._cv_alive() else None, "hidden": hidden, "msg": c["msg"],
+                "looking": bool(c["on"] and c["look_t"]),
+                "speeds": {k: [v[0], v[2]] for k, v in self.CLEAN_SPEEDS.items()}}
+
+    # ---------- инвентаризация уборки: что лежало в начале, что добавилось, что взято. Под платформой и плечами
+    # печенье камере не видно — «брать нечего» ещё не значит «всё убрано» (2026-10-08 последнее осталось)
+    CLEAN_MATCH_MM = 25.0            # то же печенье в списке (A ±3 мм, плюс смещение при неудачном захвате)
+    CLEAN_LOOKS = 3                  # столько раз отъехать и посмотреть на скрытые места, прежде чем сдаться
+    CLEAN_LOOK_WAIT_S = 2.0          # после отъезда — столько смотреть
+
+    def _clean_inv_update(self, pickable: list, now: float) -> None:
+        c = self.clean
+        for d in pickable:
+            if d.x_mm is None or d.conf < self.auto_cfg.min_conf:
+                continue
+            it = next((it for it in c["inv"]
+                       if math.hypot(it["x"] - d.x_mm, it["y"] - d.y_mm) <= self.CLEAN_MATCH_MM), None)
+            if it is None:
+                c["inv"].append({"x": float(d.x_mm), "y": float(d.y_mm), "state": "wait", "seen": now,
+                                 "added": bool(c.get("inv_ready"))})
+                if c.get("inv_ready"):
+                    self._log("ap", f"Уборка: добавилось печенье ({d.x_mm:+.0f}, {d.y_mm:+.0f})")
+            else:
+                it["seen"] = now
+                if it["state"] in ("picked", "gone"):
+                    it["state"] = "wait"             # «взятое» лежит на месте — присоска не удержала
+                it["x"], it["y"] = float(d.x_mm), float(d.y_mm)
+
+    def _clean_mark_picked(self, xy: Optional[tuple]) -> None:
+        if not xy or not self.clean["on"]:
+            return
+        it = min(self.clean["inv"], key=lambda it: math.hypot(it["x"] - xy[0], it["y"] - xy[1]), default=None)
+        if it is not None and math.hypot(it["x"] - xy[0], it["y"] - xy[1]) <= self.CLEAN_MATCH_MM:
+            it["state"], it["seen"] = "picked", 0.0
+
+    def _clean_look_pose(self, hidden: list) -> Optional[tuple]:
+        """Куда отъехать, чтобы не загораживать скрытые места: на высоте подлёта, плечи не круче 75°,
+        как можно дальше от этих мест (платформа и плечи закрывают то, что рядом с ними и под ними)."""
+        z = self.pick_cfg.z_approach
+        cands = [(self.pick_cfg.drop_x, self.pick_cfg.drop_y)]
+        for r in (230.0, 180.0, 130.0):
+            for k in range(12):
+                a = math.radians(30.0 * k)
+                cands.append((round(r * math.cos(a), 1), round(r * math.sin(a), 1)))
+        best = None
+        for x, y in cands:
+            if self.clean["look_xy"] and math.hypot(x - self.clean["look_xy"][0], y - self.clean["look_xy"][1]) < 60:
+                continue                             # с этого места уже смотрели
+            if not self._arm_ok(x, y, z, 75.0):
+                continue
+            score = min(math.hypot(x - it["x"], y - it["y"]) for it in hidden)
+            if best is None or score > best[0]:
+                best = (score, x, y)
+        return (best[1], best[2]) if best else None
+
+    def _clean_apply_speed(self, key: str) -> None:
+        feed, ramp, name = self.CLEAN_SPEEDS[key]
+        self.link.speed(None, feed, ramp=ramp)     # без записи в плату: у платы остаётся своя скорость по умолчанию
+        self.clean["speed"] = key
+        self._log("ap", f"Уборка: скорость «{name}» — {feed:.0f} мм/с, разгон {ramp} мс")
+
+    def cmd_clean_speed(self, a: dict) -> dict:
+        key = str(a.get("speed", ""))
+        if key not in self.CLEAN_SPEEDS:
+            raise CommandError("Скорость: slow | mid | fast | max")
+        self.clean["speed"] = key
+        self._save_params()
+        if self.link.connected:
+            self._clean_apply_speed(key)           # во время уборки — со следующего хода
+        self._emit_state()
+        return self._clean_json()
+
+    def cmd_clean(self, a: dict) -> dict:
+        """«Убрать все печенья»: авто-режим «захват» с выбранной скоростью — по одному, ближайшее первым,
+        сброс за коробкой; заканчивает сам, когда у коробки печений не осталось."""
+        if a.get("speed") in self.CLEAN_SPEEDS:
+            self.clean["speed"] = str(a["speed"])
+        if self.pick_cfg.firmware_cycle:
+            # медленное касание и пониженная защита пола есть только в цикле пульта
+            self.pick_cfg.firmware_cycle = False
+            self._save_params()
+            self._log("ap", "Уборка: цикл захвата — на стороне пульта (медленное касание)")
+        if self.link.connected:
+            self._clean_apply_speed(self.clean["speed"])
+        self.cmd_auto_mode({"mode": "pick"})       # проверки: поза, зрение, привязка, параметры захвата
+        self.clean.update(on=True, start=self.picker.cycles_done, msg="", idle_since=0.0, inv=[], looks=0,
+                          look_t=0.0, look_xy=None, inv_ready=False)
+        left = self._clean_left()
+        self._log("ap", f"Уборка запущена: печений {left}, скорость «{self.CLEAN_SPEEDS[self.clean['speed']][2]}»")
+        self._emit_state()
+        return self._clean_json()
+
+    def _clean_tick(self, pickable: list, now: float) -> None:
+        """Уборка: список печений ведём по ходу; «брать нечего» CLEAN_DONE_S секунд — сверка со списком:
+        есть неубранные и невидимые (под платформой или плечом) — отъехать и посмотреть, иначе — готово."""
+        c = self.clean
+        if not c["on"]:
+            return
+        if self.auto_cfg.mode != "pick":
+            c.update(on=False, msg=c["msg"] or "остановлено")
+            return
+        st = self.link.state
+        busy = self.picker.is_busy() or st.moving or st.queue
+        if not busy:
+            self._clean_inv_update(pickable, now)    # только с места: на ходу метки и детекции смазаны
+            c["inv_ready"] = True
+        if busy and c["look_t"]:
+            c["look_t"] = now                        # отъезд ещё идёт — смотреть начнём с его конца
+        if busy or self.auto.choose(pickable) is not None:
+            c["idle_since"] = 0.0
+            if not busy:
+                c["look_t"] = 0.0                    # после отъезда нашлось — уборка продолжается
+            return
+        if c["look_t"]:                              # отъехали посмотреть — дать камере разглядеть
+            if now - c["look_t"] < self.CLEAN_LOOK_WAIT_S:
+                return
+            c["look_t"] = 0.0
+            c["idle_since"] = now - (self.CLEAN_DONE_S - 1.0)   # посмотрели — решаем через секунду
+        if not c["idle_since"]:
+            c["idle_since"] = now
+            return
+        if now - c["idle_since"] < self.CLEAN_DONE_S:
+            return
+        tries_out = lambda it: self.auto.tries_at(it["x"], it["y"]) >= self.auto_cfg.max_tries
+        hidden = [it for it in c["inv"] if it["state"] == "wait" and now - it["seen"] > self.CLEAN_DONE_S - 1
+                  and not tries_out(it)]
+        if hidden and c["looks"] < self.CLEAN_LOOKS:
+            pose = self._clean_look_pose(hidden)
+            if pose is not None:
+                c["looks"] += 1
+                c["look_xy"] = pose
+                c["look_t"] = now                    # пока едет — сдвигается; по концу хода — CLEAN_LOOK_WAIT_S смотреть
+                self._log("ap", f"Уборка: не видно {len(hidden)} печ. из списка (" + ", ".join(
+                    f"{it['x']:+.0f} {it['y']:+.0f}" for it in hidden) + f") — отъезжаю посмотреть в ({pose[0]:+.0f}, {pose[1]:+.0f})")
+                try:
+                    self._move_segmented(pose[0], pose[1], self.pick_cfg.z_approach)
+                except Exception as exc:
+                    self._log("wa", f"Уборка: отъехать посмотреть не вышло — {exc}")
+                    c["look_t"] = 0.0
+                return
+        for it in hidden:
+            it["state"] = "gone"
+        self.auto_cfg.mode = "off"
+        n = max(0, self.picker.cycles_done - int(c["start"]))
+        skipped = sum(1 for tx, ty, k in self.auto.tried if k >= self.auto_cfg.max_tries)
+        lost = len(hidden)
+        tail = (f", не взялось {skipped}" if skipped else "") + (f", не нашёл {lost} (смотрел с {c['looks']} мест)" if lost else "")
+        c.update(on=False, msg=f"готово: убрано {n}{tail}")
+        self._log("ap", f"Уборка закончена: циклов {n}{tail}")
+        self.toast(f"Уборка закончена: убрано {n}{tail}", "ok" if not lost else "warn")
+        self._emit_state()
 
     def cmd_auto_mode(self, a: dict) -> dict:
         mode = str(a.get("mode", "off"))
@@ -5909,6 +6101,7 @@ class RobotApp:
             self._target = None                      # платформа у сброса — верхняя камера снова видит всё сама
         if ok and cookie_id is not None:
             self.auto.picked_ids.add(cookie_id)
+            self._clean_mark_picked(self.picker.last_target)
             self._log("ap", f"[PICK] ID={cookie_id}: цикл завершён")
         elif not ok:
             self._log("er", f"[PICK] ID={cookie_id}: цикл не выполнен — {error}")

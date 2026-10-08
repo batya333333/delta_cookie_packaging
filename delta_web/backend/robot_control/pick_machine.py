@@ -112,6 +112,7 @@ class PickMachine:
         self._step_cmd_id: Optional[int] = None       # id последнего хода Python-цикла — проверяем его результат
         self.mover = None                             # mover(x, y, z) → id: ход с нарезкой (ставит приложение)
         self.guard = None                             # guard(low: bool): защита пола и подача на медленном участке (приложение)
+        self.last_target: Optional[tuple[float, float]] = None
         self.guard_low = False
 
     def is_busy(self) -> bool:
@@ -134,6 +135,7 @@ class PickMachine:
         self._step_cmd_id = None
         self.last_result = None
         self.target = (x_mm, y_mm)
+        self.last_target = (x_mm, y_mm)              # остаётся и после конца цикла — кто что брал
         self.target_id = cookie_id
         self._last_change = time.time()
 
@@ -377,6 +379,7 @@ class AutoConfig:
     skip_picked: bool = True       # не хватать одно и то же печенье дважды
     max_speed_mm_s: float = 0.0    # 0 = не фильтровать по скорости
     check_kinematics: bool = True  # отсеивать точки, недостижимые по IK
+    max_tries: int = 2             # столько попыток на одно место — дальше авто-режим его пропускает
 
 
 class AutoController:
@@ -401,11 +404,26 @@ class AutoController:
         self.in_flight_id: Optional[int] = None
         self.last_message: str = ""
         self.hold = None                             # hold() → True: робот занят операцией — новых ходов не начинать
+        # места, куда уже ездили брать: [(x, y, попыток)] — печенье, что не берётся, не мучаем больше max_tries раз
+        self.tried: list = []
 
     def reset(self) -> None:
         self.picked_ids.clear()
         self.sent_count = 0
         self.in_flight_id = None
+        self.tried = []
+
+    TRY_RADIUS_MM = 20.0                             # то же место: печенье с прошлой попытки (A ±3 мм)
+
+    def tries_at(self, x: float, y: float) -> int:
+        return sum(n for tx, ty, n in self.tried if (tx - x) ** 2 + (ty - y) ** 2 <= self.TRY_RADIUS_MM ** 2)
+
+    def note_try(self, x: float, y: float) -> None:
+        for i, (tx, ty, n) in enumerate(self.tried):
+            if (tx - x) ** 2 + (ty - y) ** 2 <= self.TRY_RADIUS_MM ** 2:
+                self.tried[i] = (x, y, n + 1)
+                return
+        self.tried.append((x, y, 1))
 
     def in_workspace(self, x_mm: float, y_mm: float, z_mm: Optional[float] = None) -> bool:
         self.kinematics.update_limits(self.link.state)   # лимиты могли поменять на ходу
@@ -422,7 +440,8 @@ class AutoController:
         return True
 
     def choose(self, detections) -> Optional[object]:
-        """Лучшая по уверенности детекция внутри рабочей зоны."""
+        """Ближайшее к платформе печенье в рабочей зоне (уверенность — порогом): меньше переездов.
+        Место, где печенье не взялось max_tries раз, пропускаем — авто-режим не крутится на одном."""
         candidates = []
         for d in detections:
             if d.conf < self.cfg.min_conf:
@@ -435,10 +454,13 @@ class AutoController:
                 continue
             if d.id == getattr(self, "in_flight_id", None):
                 continue
+            if self.cfg.mode == "pick" and self.tries_at(d.x_mm, d.y_mm) >= self.cfg.max_tries:
+                continue
             candidates.append(d)
         if not candidates:
             return None
-        return max(candidates, key=lambda d: d.conf)
+        st = self.link.state
+        return min(candidates, key=lambda d: (d.x_mm - st.x) ** 2 + (d.y_mm - st.y) ** 2)
 
     def process(self, detections) -> Optional[str]:
         """
@@ -466,6 +488,7 @@ class AutoController:
                 return None
             if not self.picker.start(target.x_mm, target.y_mm, target.id):
                 return None
+            self.note_try(target.x_mm, target.y_mm)
             self.in_flight_id = target.id               # в picked_ids попадёт по подтверждённому результату (on_finish)
             self.sent_count += 1
             msg = (f"[PICK] ID={target.id}  ({target.x_mm:+.1f}, {target.y_mm:+.1f}) мм  "
