@@ -179,6 +179,31 @@ class DeltaKinematics:
             return None
         return (round(p[0], 2), round(p[1], 2), round(p[2], 2))
 
+    def forward_robust(self, angles: tuple[float, float, float], guesses=()) -> Optional[tuple[float, float, float]]:
+        """
+        Прямая задача, которая не теряется: Ньютон из подсказок, потом из сетки по рабочей зоне.
+        Подсказка «где плата думает» после неверного SetPos лежит в сотнях мм от правды, и
+        Ньютон из неё уходит в недостижимое — тогда «факт» пропадал как раз тогда, когда нужен.
+        Ответ проверяется обратной задачей (≤ 0,01°).
+        """
+        def good(p):
+            if p is None:
+                return False
+            a = self.angles_raw(*p)
+            return a is not None and max(abs(a[i] - angles[i]) for i in range(3)) < 0.01
+        tried = [tuple(g) for g in guesses if g is not None] + [(0.0, 0.0, 700.0)]
+        for g in tried:
+            p = self.forward(angles, guess=g)
+            if good(p):
+                return p
+        for z in (700.0, 550.0, 850.0, 450.0, 1000.0):
+            for x in (0.0, -200.0, 200.0):
+                for y in (0.0, -200.0, 200.0):
+                    p = self.forward(angles, guess=(x, y, z))
+                    if good(p):
+                        return p
+        return None
+
     def to_angles(self, x: float, y: float, z: float) -> tuple[float, float, float]:
         """Углы трёх плеч в градусах. ValueError, если точка недостижима."""
         reason = self.check(x, y, z)

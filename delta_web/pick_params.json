@@ -1,12 +1,14 @@
 {
- "z_approach": 600.0,
+ "z_approach": 570.0,
  "z_pick": 690.0,
- "drop_x": 0.0,
- "drop_y": 100.0,
+ "drop_x": 130.0,
+ "drop_y": -180.0,
  "drop_z": null,
  "use_vacuum": true,
  "firmware_cycle": false,
  "align_before_pick": false,
+ "vacuum_early": true,
+ "grip_dwell_s": 0.8,
  "xy_limit_mm": 250.0,
  "min_conf": 0.6,
  "hand": {

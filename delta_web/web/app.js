@@ -54,6 +54,7 @@ const debounce = (fn, ms) => { let h; return (...a) => { clearTimeout(h); h = se
 // Без модальных окон: опасное действие подтверждается вторым нажатием в течение 3 с
 // второе нажатие засчитывается не раньше чем через 0,4 с: привычный двойной клик не подтверждает
 const ARMED = {};
+let setposForce = null;              // SetPos, отклонённый сверкой: {x, y, z, until} — подтверждается только он же
 function armed(key, text) {
   const t = ARMED[key], now = Date.now();
   if (t && now - t >= 400 && now - t < 3000) { delete ARMED[key]; return true; }
@@ -127,7 +128,9 @@ function renderState() {
   $('connBtn').textContent = conn ? 'Отключить' : 'Подключить'; $('connBtn').disabled = !!st.connecting;
   // верхняя полоса
   $('pSync').className = 'pill ' + (!conn ? '' : st.synced ? 'ok' : 'warn');
-  $('pSyncV').textContent = !conn ? '—' : st.synced ? 'есть' : 'нужен SetPos';
+  const ph = (st.pose || {}).phase;
+  $('pSyncV').textContent = !conn ? '—' : st.synced ? (ph === 'suspect' ? 'под сомнением' : 'есть')
+    : {checking: 'определяю…', need_cal: 'мини-калибровка', released: 'моторы отпущены', calibration: 'калибровка'}[ph] || 'нет';
   $('pPosP').className = 'pill ' + (st.moving ? 'acc' : conn ? 'ok' : '');
   $('pPos').textContent = conn ? fmtPos(st.x, st.y, st.z) : '—';
   $('pQ').textContent = st.queue; $('pQueue').className = 'pill ' + (st.queue ? 'acc' : '');
@@ -135,6 +138,16 @@ function renderState() {
   $('pMode').className = 'pill ' + (st.auto_mode && st.auto_mode !== 'off' ? 'acc' : '');
   renderIdle(st.idle);
   $('blocker').hidden = !conn || st.synced;
+  if (!$('blocker').hidden) {
+    // подпись — только про то, что происходит сейчас: старое «Поза определена» после новой потери вводило бы в заблуждение
+    const live = ['checking', 'need_cal', 'released', 'lost', 'calibration'].includes(ph);
+    const pm = live ? (st.pose || {}).msg : '';
+    setText($('blockerText'), pm || 'Плата не знает, где схват — координатные движения отклоняются. Пульт определяет позу сам: энкодеры, метки в камере A, дальномер.');
+    $('blocker').classList.toggle('cal', ph === 'need_cal');
+    $('poseCal').hidden = !(ph === 'need_cal' || ph === 'released');
+    $('poseAutoBtn').disabled = ph === 'checking' || !!st.moving;
+    $('poseAutoBtn').textContent = ph === 'checking' ? 'Определяю…' : 'Определить позу';
+  }
   // без синхронизации доступен только подъём (Z ↑): им выводят платформу в рабочую зону перед привязкой
   document.querySelectorAll('#pad .btn').forEach(b => b.disabled = !conn || (!st.synced && b.dataset.z !== '-1'));
   // карта
@@ -286,6 +299,7 @@ function fillPick() {
   $('zApp').value = PICK.z_approach; $('zPick').value = PICK.z_pick; $('dropX').value = PICK.drop_x; $('dropY').value = PICK.drop_y;
   $('fwCycleChk').checked = !!PICK.firmware_cycle; $('vacChk').checked = !!PICK.use_vacuum; $('alignChk').checked = !!PICK.align_before_pick;
   $('xyLim').value = AUTO.xy_limit; $('minConf').value = AUTO.min_conf;
+  zPickInfo();
 }
 
 function renderCycle() { [...$('cycle').children].forEach((c, i) => c.className = i < cycleStep ? 'done' : i === cycleStep ? 'now' : ''); }
@@ -356,6 +370,7 @@ function renderVision() {
   // печенья: таблица, карта на вкладке управления, вид сверху
   const rows = (v.dets || []).slice().sort((a, b) => a.id - b.id);
   renderDetTable(rows, on);
+  renderTarget(v.target, rows);
   $('dets').innerHTML = rows.filter(r => r.x !== null && r.y !== null).map(r => `<circle cx="${r.x}" cy="${-r.y}" r="12" fill="var(--ok)" opacity="${r.ok ? .75 : .3}"/>`).join('');
   renderTopMap(v, rows);
   renderCamCal(v);
@@ -480,6 +495,26 @@ function renderDetTable(rows, on) {
   });
 }
 
+/* Цель «ехать»/«захватить»: над печеньем платформа закрывает его от верхней камеры, строка таблицы
+   гаснет — цель остаётся здесь, с теми же кнопками. */
+function renderTarget(t, rows) {
+  const el = $('detTarget');
+  if (!t) { if (!el.hidden) { el.hidden = true; el.innerHTML = ''; } return; }
+  const seen = rows.some(r => r.id === t.id);
+  const src = t.fixed ? `по камере ${t.src}` : `по камере ${t.src} — ±15 мм, «захватить» сначала посмотрит верхней камерой`;
+  const h = `<span><b>Цель ID ${t.id}</b> <span class="num">X ${(+t.x).toFixed(0)} · Y ${(+t.y).toFixed(0)}</span> <small>${esc(src)}${seen ? '' : ' · сейчас не в кадре (под платформой)'}</small></span>`
+    + `<span class="act"><button class="btn ghost sm" data-act="detMove(${t.id})">ехать</button> <button class="btn ghost sm" data-act="detPick(${t.id})">захватить</button> <button class="btn ghost sm" data-act="targetClear()">забыть</button></span>`;
+  if (el.dataset.h !== h) { el.innerHTML = h; el.dataset.h = h; }
+  el.hidden = false;
+}
+function zPickInfo() {
+  // где кончик присоски на Z захвата: пол по дальномеру, коробка и присоска — из полей демо
+  const fl = +ST.floor_level, z = +$('zPick').value, box = +$('bdBox').value || 110, cup = +$('bdCup').value || 70;
+  if (!(fl > 0) || !(z > 0)) { setText($('zPickInfo'), ''); return; }
+  const gap = fl - z - cup - (box + 8);
+  setText($('zPickInfo'), `На Z захвата ${z.toFixed(0)} кончик присоски ≈ ${gap >= 0 ? gap.toFixed(0) + ' мм выше' : (-gap).toFixed(0) + ' мм ниже'} верха печенья (пол ${fl.toFixed(0)}, коробка ${box}, печенье 8, присоска ${cup}). Чтобы присоска легла на печенье, нужно ≈ 0…−3 мм.`);
+}
+
 /* ───────── камера на платформе ───────── */
 let hdTimer = null;
 function renderHand(h) {
@@ -563,7 +598,17 @@ function renderErrs() {
 const A = {
   async toggleConnect() { if (ST.connected) await api('disconnect'); else await api('connect', {port: $('portSel').value, simulate: $('simChk').checked}); },
   async stop() { await api('stop'); toast('СТОП: очередь очищена, авто-режим выключен. Нужен SetPos.', 'crit'); },
-  async setpos() { await api('setpos', {x: $('ax').value, y: $('ay').value, z: $('az').value}); },
+  async setpos() {
+    // не сходится с датчиками — пульт откажет; второе нажатие с теми же числами в течение 10 с —
+    // «я точно поставил платформу сюда». Поменял числа — сверка заново
+    const args = {x: $('ax').value, y: $('ay').value, z: $('az').value};
+    const f = setposForce; setposForce = null;
+    if (f && f.until > Date.now() && f.x === args.x && f.y === args.y && f.z === args.z) args.force = true;
+    try { await api('setpos', args); }
+    catch (e) { if (/не сходится с датчиками/.test(e.message || '')) setposForce = {...args, until: Date.now() + 10000}; }
+  },
+  async poseAuto() { setposForce = null; await api('pose_auto'); },
+  async poseLift() { setposForce = null; await api('pose_lift'); toast('Поднимаю, пока камера A не увидит метки платформы…', ''); },
   async moveAbs() { const x = +$('ax').value, y = +$('ay').value, z = +$('az').value; await api('move', {x, y, z}); target = [x, y]; $('moveHint').textContent = `Отправлено move ${x}, ${y}, ${z}`; },
   async home() { await api('home'); target = [0, 0]; },
   async grip() { await api('grip', {close: !gripClosed}); gripClosed = !gripClosed; renderState(); },
@@ -638,6 +683,7 @@ const A = {
   async camPointDel(cam, i, px, py) { await api('cam_point_del', {cam, i, px, py}); },
   async camSwap() { if (!armed('swap', 'Поменять камеры A и B местами? Нажми ещё раз')) return; await api('cam_swap'); toast('Камеры A и B поменялись ролями', 'ok'); A.listCameras(false).catch(() => {}); },
   async detPick(id) { await api('det_pick', {id}); },
+  async targetClear() { await api('target_clear', {}); },
   // настройки
   async wsApply(save) {
     await api('limits', {x_limit: $('wx').value, y_limit: $('wy').value, z_min: $('wzmin').value, z_max: $('wzmax').value, z_home: $('wh').value, angle_min: $('amin').value, angle_max: $('amax').value, save});
@@ -689,7 +735,7 @@ const A = {
   renderLog, calPreview: debounce(async () => { if (!(CAL.top && CAL.bottom) || !$('dist').value) return; try { CAL = await api('cal_compute', {distance: $('dist').value, z_bottom_abs: $('zabs').value}); renderCal(); } catch (e) { $('calOut').textContent = '⚠ ' + e.message; } }, 400),
   wsPreview, tolInput,
   confInput: debounce(() => { $('confV').textContent = (+$('confRange').value).toFixed(2); api('vision_conf', {conf: $('confRange').value}).catch(() => {}); }, 300),
-  pickParams: debounce(async () => { try { const r = await api('pick_params', {z_approach: $('zApp').value, z_pick: $('zPick').value, drop_x: $('dropX').value, drop_y: $('dropY').value, xy_limit: $('xyLim').value, min_conf: $('minConf').value, use_vacuum: $('vacChk').checked, firmware_cycle: $('fwCycleChk').checked, align_before_pick: $('alignChk').checked}); PICK = r.pick; AUTO = r.auto; $('pickHint').className = 'hint'; $('pickHint').textContent = 'Параметры применены. Z захвата больше Z подлёта (меньше Z = выше).'; renderState(); } catch (e) { $('pickHint').className = 'hint crit'; $('pickHint').textContent = e.message; } }, 500),
+  pickParams: debounce(async () => { try { const r = await api('pick_params', {z_approach: $('zApp').value, z_pick: $('zPick').value, drop_x: $('dropX').value, drop_y: $('dropY').value, xy_limit: $('xyLim').value, min_conf: $('minConf').value, use_vacuum: $('vacChk').checked, firmware_cycle: $('fwCycleChk').checked, align_before_pick: $('alignChk').checked}); PICK = r.pick; AUTO = r.auto; zPickInfo(); $('pickHint').className = 'hint'; $('pickHint').textContent = 'Параметры применены. Z захвата больше Z подлёта (меньше Z = выше).'; renderState(); } catch (e) { $('pickHint').className = 'hint crit'; $('pickHint').textContent = e.message; } }, 500),
 };
 function wsPreview() { const x = +$('wx').value || 350, y = +$('wy').value || 350; $('miniBox').setAttribute('x', -x); $('miniBox').setAttribute('y', -y); $('miniBox').setAttribute('width', 2 * x); $('miniBox').setAttribute('height', 2 * y); $('miniT').textContent = `±${x}/${y} · Z ${$('wzmin').value}…${$('wzmax').value}`; }
 function tolInput(el) { $('tolV').textContent = el.value; $('tolD').textContent = (el.value / (ST.steps_per_deg || 8.8888)).toFixed(2); }

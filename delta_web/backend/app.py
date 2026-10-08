@@ -21,6 +21,7 @@ import math
 import queue
 import threading
 import time
+import types
 from typing import Any, Callable, Optional
 
 import cv2
@@ -30,6 +31,7 @@ from robot_control.delta_link import DeltaLink, find_arduino, is_system_port, li
 from robot_control.pick_machine import AutoConfig, AutoController, PickConfig, PickMachine
 from robot_control.calibration import CalPoint, ZCalibration
 from robot_control.delta_kinematics import GEOMETRY_DEFAULTS
+from robot_control import pose_keeper
 from computer_vision.vision_engine import Detection, HudInfo, VisionConfig, VisionEngine, available_models, id_color
 from computer_vision.multi_cam import (ROLES, CamObs, DemoWorld, Fuser, MarkerTracker, PlaneMap, draw_overlay, find_aruco,
                                        fit_projection, handedness, list_cameras, make_thumb, match_layouts, mm_per_px,
@@ -90,6 +92,10 @@ class RobotApp:
         self.picker.aligner = self._hand_aligner
         self.picker.on_finish = self._on_pick_finish
         self.picker.mover = lambda x, y, z: self.link.move_segmented(x, y, z, self.segment_mm, check=self._check_point)
+        self.picker.guard = self._pick_guard
+        self._pick_guard_saved: Optional[tuple] = None
+        # авто-режим не начинает ход, пока робот занят операцией (определение позы, калибровки)
+        self.auto.hold = lambda: bool(self._op_name) or self._pose_busy
 
         self._clients: list[queue.Queue] = []
         self._clients_lock = threading.Lock()
@@ -110,6 +116,9 @@ class RobotApp:
         self._cam_note: dict[str, str] = {}           # предупреждения: переткнули, сдвинули
         self._ident_checked = False
         self._dets: list = []                         # общие печенья: их видят авто-режим и таблица
+        # цель «ехать»/«захватить»: над печеньем платформа закрывает его от верхней камеры, и строка
+        # пропадает — точка остаётся здесь (печенья лежат, пока их не возьмут)
+        self._target: Optional[dict] = None
         self._fps = 0.0
         self._last_vision_emit = 0.0
         self.vision_cfg: dict[str, Any] = {"cams": [0, 1], "model": "medium", "conf": 0.40, "cam_h": 400.0,
@@ -151,6 +160,24 @@ class RobotApp:
         self._cal_pending_z: Optional[float] = None
         self.cal_quick_gear: Optional[float] = None
         self.follow = False
+        # поза сама (см. «поза по измерениям»): что известно о позе — для пульта
+        self.pose_state: dict = {"phase": "unknown", "msg": "", "src": "", "t": 0.0}
+        self._pose_lock = threading.Lock()
+        self._pose_timer: Optional[threading.Timer] = None
+        self._pose_busy = False
+        self._pose_reason = ""
+        self._pose_again: Optional[str] = None
+        self._enc_ref_ok = False                     # опора «счёт энкодера ↔ угол плеча» проверена и не ломалась
+        self._synced_t = 0.0                         # когда плата последний раз сказала position_synced
+        self._board_err: Optional[tuple] = None      # (код ошибки платы, время)
+        self._cam_mute: Optional[tuple] = None       # здесь камера A уже спорила зря — не дёргать снова
+        self._pose_fails = 0                         # плата подряд не приняла позу — дальше не повторять сам
+        self._pose_again_mon = False                 # отложенная просьба — сверка в покое (без тревог)
+        self._pose_monitor_req = False
+        self._pose_last_adopt = False                # последняя поза принята adopt (энкодеры не тронуты)
+        self._tof_mute: Optional[tuple] = None       # (x, y, z, просвет): здесь дальномер уже спорил зря
+        self._cal_session = False                    # идёт калибровка редуктора по энкодерам драйверов
+        self._test_running = False                   # тест моторов: позу — после него
         self._bg_stop = threading.Event()
         self._pick_thread = threading.Thread(target=self._pick_ticker, daemon=True, name="pick-ticker")
         self._sensor_thread = threading.Thread(target=self._sensor_loop, daemon=True, name="sensors")
@@ -160,6 +187,8 @@ class RobotApp:
         self._follow_thread.start()
         self._idle_loop_thread = threading.Thread(target=self._idle_loop, daemon=True, name="idle")
         self._idle_loop_thread.start()
+        self._pose_mon_thread = threading.Thread(target=self._pose_monitor_loop, daemon=True, name="pose-monitor")
+        self._pose_mon_thread.start()
         # авто-принятие позы: плечи сдвинули рукой при отпущенных моторах
         self._adopt_timer: Optional[threading.Timer] = None
 
@@ -213,12 +242,15 @@ class RobotApp:
 
     def _on_msg(self, msg: dict) -> None:
         if "error" in msg:
+            self._board_err = (str(msg["error"]), time.time())
             self._log("er", f"Плата: {msg['error']}" + (f" (id {msg['id']})" if "id" in msg else ""))
             if msg["error"] == "NEED_SETPOS":
-                self.toast("Плата ждёт SetPos — координатные команды отклоняются", "warn")
+                self.toast("Плата не знает позу — координатные команды отклоняются; определяю позу", "warn")
+                self._pose_request("плата без позы", 1.0)
             elif msg["error"] == "MOVE_TIMEOUT":
-                self.toast("Драйверы не подтвердили ход: плата остановилась, очередь очищена, нужен SetPos", "crit")
+                self.toast("Драйверы не подтвердили ход: плата остановилась, очередь очищена; определяю позу", "crit")
                 self._abort_automation("ход не подтверждён драйверами")
+                self._pose_request("ход не подтверждён", 1.0)
             elif msg["error"] == "BAD_LIMITS":
                 self.toast("Плата не приняла границы: X/Y 1…1500, каждая Z-граница 50…2500, угол мин < макс", "crit")
         ev = msg.get("event")
@@ -232,26 +264,34 @@ class RobotApp:
             why = {"pulses": "счётчики драйверов разошлись", "moved": "плечи сдвинулись",
                    "tof": "просвет под платформой не совпал", "no_drv": "драйверы молчат",
                    "unreachable": "сохранённая точка вне зоны"}.get(str(msg.get("restored")), str(msg.get("restored")))
-            self._log("wa", f"Поза после перезагрузки не восстановлена: {why} — нужен SetPos")
+            self._log("wa", f"Поза после перезагрузки не восстановлена платой: {why} — определяю по датчикам")
         if msg.get("status") == "ready":
+            # опора энкодеров цела, только если плата сама восстановила позу; иначе — проверять камерой
+            self._enc_ref_ok = bool(msg.get("synced"))
             if time.time() - getattr(self.link, "connected_at", 0.0) < 6.0:
                 self._log("ap", f"Плата загрузилась после открытия порта (сброс: {msg.get('reset', '?')})")
             else:
-                self._log("wa", f"Плата перезагрузилась (причина: {msg.get('reset', '?')}) — синхронизация потеряна, нужен SetPos")
-                self.toast("Плата перезагрузилась: позиция потеряна, нужен SetPos", "crit")
+                self._log("wa", f"Плата перезагрузилась (причина: {msg.get('reset', '?')}) — синхронизация потеряна, определяю позу")
+                self.toast("Плата перезагрузилась — определяю позу по датчикам", "crit")
                 self._abort_automation("перезагрузка платы")
+            # сверка позы с дальномером в плате не знает про коробку (над крышкой — ложный tof_desync, и так по
+            # кругу); её делает пульт в покое (_pose_monitor_loop) — в плате выключаем до перезагрузки, без записи
+            self.link.set_tof_check(0.0)
+            # при каждом запуске: поза по энкодерам, камере A и дальномеру (и проверка восстановленной платой)
+            self._pose_request("запуск платы", 2.5)
         if ev == "stall":
             st = self.link.state
             how = ("на подъёме — стоп без отвода (вниз к коробке не отводит)" if msg.get("ascent")
                    else f"отводит плечи вверх на {msg.get('retract_deg', '?')}°")
             self._log("er", f"УПОР: {st.last_stall}. Плата остановила моторы, {how}; синхронизация сброшена")
-            self.toast(f"Упор! {st.last_stall}. Плечи отведены вверх, нужен SetPos", "crit")
+            self.toast(f"Упор! {st.last_stall}. Позу восстановлю по энкодерам сам — SetPos не нажимай", "crit")
             self._abort_automation("упор")
         elif ev == "desync":
             st = self.link.state
             self._log("wa", f"Рассинхрон: {st.last_stall}")
-            self.toast("Валы сдвинулись в покое (рукой или перезагрузка драйверов) — плата сбросила синхронизацию, нужен SetPos", "warn")
+            self.toast("Валы сдвинулись в покое (рукой или перезагрузка драйверов) — определяю позу по датчикам", "warn")
             self._abort_automation("рассинхрон")
+            self._pose_request("валы сдвинулись в покое", 1.5)
         elif ev == "floor":
             st = self.link.state
             if msg.get("why") == "block":
@@ -259,7 +299,7 @@ class RobotApp:
                 self.toast(f"Ход вниз отклонён: {st.last_floor}", "warn")
             else:
                 self._log("er", f"ЗАЩИТА ПО ПРОСВЕТУ: {st.last_floor}. Плата остановила ход и отводит плечи вверх")
-                self.toast(f"Мало места под платформой ({msg.get('mm', '?')} мм) — стоп и отвод вверх, нужен SetPos", "crit")
+                self.toast(f"Мало места под платформой ({msg.get('mm', '?')} мм) — стоп и отвод вверх; позу восстановлю сам", "crit")
                 self._abort_automation("просвет под платформой")
         elif ev == "ceil":
             st = self.link.state
@@ -268,12 +308,18 @@ class RobotApp:
                 self.toast(f"Подъём отклонён: {st.last_floor}", "warn")
             else:
                 self._log("er", f"ПОТОЛОК: {st.last_floor}. Плата остановила подъём")
-                self.toast(f"Платформа дошла до потолка ({msg.get('mm', '?')} мм) — стоп, нужен SetPos", "crit")
+                self.toast(f"Платформа дошла до потолка ({msg.get('mm', '?')} мм) — стоп; позу восстановлю сам", "crit")
                 self._abort_automation("потолок по просвету")
         elif ev == "tof_desync":
             self._log("er", f"Поза разошлась с дальномером: ждали просвет {msg.get('expect')} мм, датчик показывает {msg.get('mm')} — синхронизация сброшена")
-            self.toast(f"Платформа уехала мимо ведома платы: просвет {msg.get('mm')} вместо {msg.get('expect')} мм — нужен SetPos", "crit")
+            self.toast(f"Просвет {msg.get('mm')} вместо {msg.get('expect')} мм — проверяю позу энкодерами, камерой и дальномером", "crit")
             self._abort_automation("просвет разошёлся с позой")
+            if time.time() - self._synced_t < 10.0:
+                self._pose_fails += 1                # сразу после нашей же позы — не крутить круг
+                if self._pose_fails >= 3:
+                    self._pose_set("need_cal", "Плата раз за разом не соглашается с позой по дальномеру. " + self.POSE_CAL_HINT)
+                    return self.emit("msg", msg)
+            self._pose_request("дальномер разошёлся с позой", 1.0)
         elif ev == "crash_where":
             names = {1: "опрос драйверов RS485", 2: "завершение движения", 3: "отвод после упора", 4: "успокоение",
                      5: "очередь", 6: "энкодеры", 7: "дальномер", 71: "подъём дальномера", 72: "чтение дальномера",
@@ -299,6 +345,7 @@ class RobotApp:
         elif ev == "stall_done":
             ang = msg.get("ang")
             self._log("ap", f"Отвод после упора закончен; плечи по энкодерам: {ang}")
+            self._pose_request("упор", 0.5)
         elif ev == "done" and "shaft_max_deg" in msg:
             try:
                 if float(msg["shaft_max_deg"]) > 0.5 * max(self.link.state.guard_deg, 0.1):
@@ -326,17 +373,28 @@ class RobotApp:
         if status in ("limits_ok", "config_saved") and self._cal_pending_z is not None:
             z = self._cal_pending_z
             self._cal_pending_z = None
+            self._cal_session = False
             self.link.setpos(0.0, 0.0, z, wait=0)
             self.toast(f"Калибровка записана в плату, SetPos на z={z:.1f}", "ok")
             self.emit("cal", self._cal_json())
-        if status in ("raw_moving", "test_start", "test_done", "stopped"):
-            self.toast("Синхронизация сброшена — нужен SetPos", "warn")
+        if status == "position_synced":
+            self._synced_t = time.time()
+            self._enc_ref_ok = True              # плата приняла позу — от неё и считаем дальше
+        if status == "stopped":
+            # энкодеры считают и через СТОП — поза по ним, сверка камерой и дальномером
+            self._pose_request("СТОП", 1.0)
+        elif status == "raw_moving" and not self._op_name:
+            # сырой ход — джоги калибровки и проверка направлений: позу после них не трогаем сами
+            self.toast("Синхронизация сброшена сырым ходом — «Определить позу», когда закончишь", "warn")
+        if self._test_running and msg.get("event") == "done" and not self.link.state.queue:
+            self._test_running = False
+            self._pose_request("тест моторов", 1.0)
         if status == "verify":
             if self.link.state.synced:
                 self.emit("verify", {"ok": bool(msg.get("ok"))})
-            else:
-                # До SetPos плата не знает нулевое смещение плеч — сравнивать не с чем.
-                self.toast("Энкодеры прочитаны. Сравнение с заданием — после SetPos", "")
+            elif not self._pose_busy:
+                # без позы сравнивать не с чем; углы при этом свежие — их берёт «Определить позу»
+                self.toast("Энкодеры прочитаны. Сравнение с заданием — когда поза определится", "")
         if msg.get("event") == "done" and self.follow:
             self.link.request_drivers()
         self.emit("msg", msg)
@@ -352,7 +410,10 @@ class RobotApp:
         code = self.auto.kinematics.check(x, y, z)
         if code:
             raise CommandError(f"Факт ({x:.0f}, {y:.0f}, {z:.0f}) вне зоны — принять нельзя ({code})")
-        self.link.setpos(x, y, z, wait=0)
+        if self.link.supports_adopt():           # 3.8: опора энкодеров не трогается
+            self.link.adopt(x, y, z)
+        else:
+            self.link.setpos(x, y, z, wait=0)
         self._log("ap", f"{why}: позиция принята по энкодерам → {x:.1f} · {y:.1f} · {z:.1f}")
         self.toast(f"Позиция принята по энкодерам: {x:.0f} · {y:.0f} · {z:.0f}", "ok")
         self._emit_state()
@@ -384,6 +445,511 @@ class RobotApp:
             self._adopt_pose("Плечи сдвинули рукой")
         except CommandError as e:
             self._log("wa", f"Поза по энкодерам не принята: {e}")
+
+    # ══════════════════════════════════════════════════════ поза сама: по измерениям, без «объявленных» точек
+    # Синхронизацию сбрасывают упор, СТОП, raw-ход, сдвиг рукой, перезагрузка платы. Опора «счёт энкодера ↔
+    # угол плеча» при этом почти всегда цела, и поза по энкодерам верна — сверяем её с камерой A (метки
+    # платформы) и дальномером и принимаем без SetPos. Ничего не сходится — мини-калибровка: платформу в кадр.
+    # SetPos по полям — запасной путь: он обнуляет энкодеры в объявленной точке, и ошибка в ней ломает всё.
+    POSE_CAL_HINT = ("«Поднять и найти» — робот сам поднимется (только вверх), пока камера A не увидит метки, и "
+                     "определит позу. Или рукой: придержи платформу, «Отпустить моторы», поставь её над коробкой "
+                     "(метки на платформе в кадре камеры A, печенья не задевать), «Включить моторы»")
+    POSE_LIFT_MAX = 200.0        # мм по дальномеру: выше «Поднять и найти» сам не поднимает
+    PLATFORM_MARK_MM = 28.5      # сторона меток платформы (5/6/7) по кадрам A с известной позой 2026-10-07: 27,7…29,4
+    POSE_MONITOR_S = 2.0         # пока робот стоит — сверка позы с дальномером и камерой A
+    POSE_STRIKES = 3             # столько расхождений подряд — поза под сомнением
+    POSE_MON_TOF_TOL = 30.0      # мм: датчик в углу — у края коробки видит то пол, то крышку
+    POSE_MON_CAM_TOL = 12.0      # мм: камера ±2,4 над коробкой, к краям зоны хуже
+    POSE_MON_AREA = 250.0        # камеру сверяем только над рабочей зоной (|x|, |y| ≤): дальше её точность не мерили
+
+    def _pose_set(self, phase: str, msg: str, src: str = "") -> None:
+        self.pose_state = {"phase": phase, "msg": msg, "src": src, "t": round(time.time(), 1)}
+        self._emit_state()
+
+    def _pose_request(self, reason: str, delay: float = 1.0, monitor: bool = False) -> None:
+        """Определить позу в фоне. Просьбы, пришедшие, пока ждём или определяем, сливаются в одну.
+        monitor — просьба сверки в покое: без тревог, камеры сама не запускает."""
+        if not self.link.connected:
+            return
+        if self._cal_session:
+            # калибровка редуктора меряет энкодеры драйверов — SetPos их обнулил бы посреди замера
+            self._pose_set("calibration", "Идёт калибровка редуктора — поза не трогается; после «Применить» "
+                                          "или «Сбросить» определится сама")
+            return
+        with self._pose_lock:
+            if self._pose_busy:
+                if not (monitor and self._pose_again):
+                    self._pose_again, self._pose_again_mon = reason, monitor
+                return
+            if self._pose_timer is not None:
+                self._pose_timer.cancel()
+                monitor = monitor and self._pose_monitor_req   # обычная просьба важнее сверки
+            self._pose_reason, self._pose_monitor_req = reason, monitor
+            t = threading.Timer(delay, self._pose_run)
+            t.daemon = True
+            self._pose_timer = t
+            t.start()
+        if not monitor:
+            self._pose_set("checking", f"Определяю позу ({reason})…")
+
+    def _pose_cancel(self) -> None:
+        with self._pose_lock:
+            if self._pose_timer is not None:
+                self._pose_timer.cancel()
+            self._pose_timer, self._pose_again = None, None
+
+    def _pose_run(self) -> None:
+        with self._pose_lock:
+            self._pose_timer = None
+            if self._pose_busy:
+                return
+            self._pose_busy = True
+            reason, monitor = self._pose_reason, self._pose_monitor_req
+        try:
+            self._pose_once(reason, monitor)
+        except Exception as exc:
+            self._log("er", f"Поза ({reason}): {exc}")
+            self._pose_set("lost", f"Позу определить не удалось: {exc}")
+        finally:
+            with self._pose_lock:
+                self._pose_busy = False
+                again, self._pose_again = self._pose_again, None
+                again_mon = self._pose_again_mon
+            if again and self.link.connected:
+                self._pose_request(again, 1.0, monitor=again_mon)
+            elif not self.link.connected:
+                self._pose_set("unknown", "")
+
+    def _pose_once(self, reason: str, monitor: bool = False) -> None:
+        link, st = self.link, self.link.state
+        t_end = time.time() + 30.0
+        while True:                              # покой: не едет, очереди нет, ни операций, ни автоматики
+            if not link.connected:
+                self._pose_set("unknown", "")
+                return
+            if not self._idle_busy():
+                break
+            if time.time() > t_end:
+                if not monitor:
+                    self._pose_set("lost", "Робот занят (ход, авто-режим или операция) — поза не определена; "
+                                           "нажми «Определить позу», когда он освободится")
+                return
+            time.sleep(0.3)
+        if not st.motors_held:
+            self._pose_set("released", "Моторы отпущены — поза определится сама, когда их включат")
+            return
+        try:
+            self._begin_op("определение позы")
+        except CommandError:
+            with self._pose_lock:
+                self._pose_again, self._pose_again_mon = reason, monitor   # кто-то успел занять робота — после него
+            return
+        try:
+            if (not monitor and not self._cv_alive() and not self.vision_starting and not self._cv_stopping()
+                    and not link.simulated and self.vision_cfg.get("cams") and not self.vision_cfg.get("demo")):
+                try:                             # без камеры A после перезагрузки платы позу не проверить
+                    self.cmd_vision_start({})
+                    self._log("ap", "Зрение запущено само — камера A проверит позу по меткам платформы")
+                except CommandError as exc:
+                    self._log("wa", f"Зрение само не запустилось: {exc} — поза только по энкодерам и дальномеру")
+                t_v = time.time() + 25.0
+                while self.vision_starting and time.time() < t_v:
+                    time.sleep(0.3)
+            t_meas = time.time()
+            m = self._pose_measure()
+            dec = pose_keeper.decide(m)
+            checks = "; ".join(dec.checks) or "сверять не с чем"
+            if dec.pose is None:
+                if monitor and st.synced:
+                    # сверка в покое не подтвердила, но и заменить нечем: позу не трогаем, здесь больше не дёргаем
+                    self._pose_mute(m)
+                    self._pose_set("suspect", f"Поза под сомнением: {dec.why}. Робот работает дальше; "
+                                              f"если промахивается — «Определить позу»")
+                    self._log("wa", f"Сверка позы ({reason}): {dec.why}. {checks}")
+                    return
+                self._pose_set("need_cal", f"Нужна мини-калибровка: {dec.why}. {self.POSE_CAL_HINT}")
+                self._log("wa", f"Поза ({reason}) не определена: {dec.why}. Сверка: {checks}")
+                self.toast(f"Поза не определена: {dec.why} — нужна мини-калибровка (подсказка в пульте)", "crit")
+                return
+            x, y, z = dec.pose
+            if dec.keep and st.synced:
+                self._enc_ref_ok = True
+                self._pose_fails = 0
+                if dec.why or dec.tof_odd:
+                    self._pose_mute(m)
+                self._pose_set("ok", f"Поза подтверждена: {x:+.0f} · {y:+.0f} · {z:.0f} ({dec.src})"
+                               + (f". {dec.why}" if dec.why else ""), dec.src)
+                self._log("ap" if not dec.why else "wa", f"Поза ({reason}) подтверждена, без изменений. Сверка: {checks}")
+                return
+            res = self._pose_apply(dec.pose, dec.src, t_meas, m.enc)
+            if res == "retry":                   # за замер что-то сдвинулось или занялось — меряем заново
+                with self._pose_lock:
+                    self._pose_again, self._pose_again_mon = reason, monitor
+                return
+            if res != "ok":
+                self._pose_fails += 1
+                if self._pose_fails >= 3:            # плечи всё время едут или плата упирается — не крутиться
+                    with self._pose_lock:
+                        self._pose_again = None
+                    self._pose_set("need_cal", "Плата трижды не приняла позу. " + self.POSE_CAL_HINT)
+                    self.toast("Плата не принимает позу — нужна мини-калибровка (подсказка в пульте)", "crit")
+                    return
+                self._pose_set("lost", "Плата не приняла позу — меряю заново")
+                with self._pose_lock:
+                    self._pose_again, self._pose_again_mon = reason, monitor
+                return
+            self._pose_fails = 0
+            if dec.why or dec.tof_odd:
+                self._pose_mute(m, (x, y, z))
+            how = "adopt, энкодеры драйверов не тронуты" if self._pose_last_adopt else "SetPos в измеренной точке"
+            self._pose_set("ok", f"Поза определена: {x:+.0f} · {y:+.0f} · {z:.0f} ({dec.src})"
+                           + (f". {dec.why}" if dec.why else ""), dec.src)
+            self._log("ap", f"Поза ({reason}): {x:+.1f} · {y:+.1f} · {z:.1f} по {dec.src} ({how}). Сверка: {checks}")
+            self.toast(f"Поза восстановлена сама: {x:+.0f} · {y:+.0f} · {z:.0f} ({dec.src})", "ok")
+        finally:
+            self._end_op()
+            self._emit_state()
+
+    def _pose_mute(self, m, pose: Optional[tuple] = None) -> None:
+        """Здесь дальномер/камера уже спорили, а поза подтвердилась (или заменить нечем) — сверка в покое
+        их не трогает, пока платформа стоит тут и показания те же."""
+        st = self.link.state
+        p = pose or (float(st.x), float(st.y), float(st.z))
+        self._tof_mute = (p[0], p[1], p[2], m.tof)
+        self._cam_mute = (p[0], p[1])
+    def _fresh_angles(self, timeout: float = 2.0) -> Optional[tuple]:
+        """Свежие углы плеч по энкодерам (verify), None — плата не ответила."""
+        st = self.link.state
+        t0 = time.time()
+        self.link.verify()
+        while time.time() - t0 < timeout:
+            if st.enc_t > t0 and st.actual_angles:
+                return tuple(st.actual_angles)
+            time.sleep(0.05)
+        return None
+
+    def _pose_measure(self) -> "pose_keeper.Measures":
+        st = self.link.state
+        box = getattr(self, "box", None)
+        box_h = float(box["height"]) if box else 110.0
+        fl = float(st.floor_level or 0.0)
+        t_still = time.time()
+        enc, prev = None, None
+        for _ in range(4):                       # два одинаковых замера подряд: плечи стоят (после упора — отвод)
+            ang = self._fresh_angles()
+            if ang is None:
+                break
+            if prev is not None and max(abs(ang[i] - prev[i]) for i in range(3)) < 0.05:
+                if st.actual_xyz is not None:
+                    enc = tuple(round(float(v), 2) for v in st.actual_xyz)
+                break
+            prev = ang
+            t_still = time.time()
+            time.sleep(0.3)
+        tof = None
+        if fl > 0:
+            c = self._tof_clearance(n=8, dt=0.12, need=4)
+            tof = float(c) if c is not None else None
+        heights = []
+        if enc is not None and fl > 0:
+            heights.append(fl - enc[2])
+        if tof is not None:
+            heights += [tof, tof + box_h]
+        cam = self._cam_platform_solve(heights, after=t_still) if heights else None
+        board = (float(st.x), float(st.y), float(st.z)) if st.synced else None
+        # опора цела: проверяли сами — или плата сама вернула позу по счётчикам драйверов (её «ready» при
+        # открытии порта часто теряется, но status/info приходят: synced и enc_ref); 3.8 сама знает, жива ли опора
+        trusted = (self._enc_ref_ok or (st.synced and st.enc_ref is True)) and st.enc_ref is not False
+        return pose_keeper.Measures(floor=fl, box_h=box_h, enc=enc, enc_trusted=trusted, enc_kept=st.enc_ref is True,
+                                    tof=tof, cam=cam, board=board)
+
+    def _cam_platform_solve(self, heights: list, after: Optional[float] = None, wait: float = 6.0,
+                            guess: Optional[tuple] = None) -> Optional["pose_keeper.Cam"]:
+        """
+        Метки платформы в кадрах неподвижных камер → pose_keeper.Cam или None (меток < 2).
+        Высота меток над полом неизвестна точно: решаем на каждой из heights (по энкодерам, пол и крышка
+        под дальномером) — по невязкам камера сама скажет, на какой они (Cam.height_says); h_free —
+        высота из самой расстановки меток (≥ 3 метки). after — кадр снят после этого момента (робот стоял).
+        """
+        if not self._cv_alive() or not heights:
+            return None
+        roles = [r for r in self.engines if self._map(r).proj]
+        if not roles:
+            return None
+        if after is not None:
+            t_end = time.time() + wait
+            while time.time() < t_end and any(self._cam_raw_t.get(r, 0.0) < after + 0.15 for r in roles):
+                time.sleep(0.1)
+        obs0 = []
+        for role in roles:
+            if after is not None and self._cam_raw_t.get(role, 0.0) < after:
+                continue                         # кадр старый — платформа на нём могла быть в другом месте
+            pj, eng = self._map(role).proj, self.engines[role]
+            fr = self.latest_raw_frame(role)
+            if fr is None:
+                continue
+            P, k1, marks = np.array(pj["P"], float), float(pj["k1"]), pj["marks"]
+            top = float(pj.get("top", 0.0))
+            W, H = eng.frame_size
+            for mid, ms in find_aruco(fr, every=True).items():
+                if str(mid) in marks:
+                    for mm in ms:
+                        obs0.append((P, k1, W, H, marks[str(mid)], top, np.array([mm["cx"], mm["cy"]]),
+                                     float(mm.get("side") or 0.0)))
+        if not obs0:
+            return None
+        from scipy.optimize import least_squares
+        st = self.link.state
+        x0 = list(guess[:2]) if guess else [st.x if st.synced else 0.0, st.y if st.synced else 0.0]
+
+        S = self.PLATFORM_MARK_MM
+
+        def res_at(obs, p, h):
+            # центр метки и её сторона в кадре: сторона ∝ 1/расстояние до камеры — высоту видно и по одной метке
+            out = []
+            for P, k1, W, H, mk, top, u, side in obs:
+                cx, cy, hz = p[0] + mk[0], p[1] + mk[1], h + top
+                q = np.array([(cx, cy, hz), (cx - S / 2, cy - S / 2, hz), (cx + S / 2, cy - S / 2, hz),
+                              (cx + S / 2, cy + S / 2, hz), (cx - S / 2, cy + S / 2, hz)])
+                pr = project(P, k1, q, W, H)
+                out += list(pr[0] - u)
+                if side > 0:
+                    out.append(float(np.mean([np.linalg.norm(pr[1 + i] - pr[1 + (i + 1) % 4]) for i in range(4)])) - side)
+            return np.array(out)
+        best, by_h = None, {}
+        for h in heights:
+            h = round(float(h), 1)
+            if h in by_h:
+                continue
+            obs = list(obs0)
+            while True:                          # одинаковые номера бывают и на листе на полу — выкидываем несходящуюся
+                sol = least_squares(lambda p: res_at(obs, p, h), x0)
+                r = res_at(obs, sol.x, h)
+                per = np.array([np.linalg.norm(res_at([o], sol.x, h)) for o in obs])   # невязка каждой метки
+                if len(obs) <= 2 or per.max() <= max(8.0, 3.0 * float(np.median(per))):
+                    break
+                obs.pop(int(np.argmax(per)))
+            rms = float(np.sqrt(np.mean(r ** 2))) if np.all(np.isfinite(r)) else float("inf")
+            by_h[h] = (round(rms, 2), round(float(sol.x[0]), 1), round(float(sol.x[1]), 1))
+            if best is None or rms < best[0]:
+                best = (rms, float(sol.x[0]), float(sol.x[1]), float(h), obs)
+        rms, bx, by, bh, obs = best
+        h_free = None
+        if obs and all(o[7] > 0 for o in obs):  # сторона метки в кадре даёт высоту (и одной метке)
+            try:
+                sol = least_squares(lambda q: res_at(obs, q[:2], q[2]), [bx, by, bh])
+                r = res_at(obs, sol.x[:2], sol.x[2])
+                if np.all(np.isfinite(r)) and float(np.sqrt(np.mean(r ** 2))) <= max(1.5 * rms, 2.0) \
+                        and 50.0 < float(sol.x[2]) < 900.0:
+                    h_free = round(float(sol.x[2]), 1)
+            except Exception:
+                h_free = None
+        # меток — разных: одна и та же, найденная дважды (every=True), — одна метка, высоту она не различает
+        return pose_keeper.Cam(n=len({id(o[4]) for o in obs}), by_h=by_h, h_free=h_free)
+
+    def _pose_apply(self, pose: tuple, src: str, t_meas: float, enc: Optional[tuple]) -> str:
+        """Принять позу: «ok» | «retry» (за замер что-то сдвинулось — мерить заново) | «fail».
+        По энкодерам на 3.8+ — adopt (опора энкодеров не трогается, плата сама сверит), иначе setpos.
+        Перед отправкой — ещё раз покой и свежие углы: setpos у платы без проверки занятости."""
+        x, y, z = pose
+        link, st = self.link, self.link.state
+        self.auto.kinematics.update_limits(st)
+        code = self.auto.kinematics.check(x, y, z)
+        if code:
+            raise CommandError(f"поза ({x:.0f}, {y:.0f}, {z:.0f}) вне зоны платы ({code})")
+        # опоры у платы нет (NO_REF раньше) — поза по энкодерам здесь подтверждена камерой: setpos её и создаст
+        use_adopt = src == "энкодеры" and link.supports_adopt() and st.enc_ref is not False
+        for _ in range(2):
+            if (st.moving or st.queue or self.picker.is_busy() or self.auto_cfg.mode != "off"
+                    or self.hand_auto.get("on") or self.top_servo.get("on") or not st.motors_held
+                    or self._synced_t > t_meas):
+                return "retry"                   # поехал, включили автоматику или позу задали вручную
+            if enc is not None:
+                ang0 = st.actual_angles
+                ang = self._fresh_angles()
+                if ang is None or ang0 is None or max(abs(ang[i] - ang0[i]) for i in range(3)) > 0.05:
+                    return "retry"
+            t0 = time.time()
+            if use_adopt:
+                link.adopt(x, y, z)
+            else:
+                link.setpos(x, y, z, wait=0)
+            while time.time() - t0 < 3.0:
+                if self._synced_t > t0:
+                    break
+                if self._board_err and self._board_err[1] >= t0:
+                    break
+                time.sleep(0.05)
+            err = self._board_err[0] if self._board_err and self._board_err[1] >= t0 else None
+            if err == "NO_REF" and use_adopt:
+                # у платы опоры нет (редуктор, направления, геометрия, перезапуск драйверов): углы энкодеров
+                # ничего не значат — позу по ним не принимаем, меряем заново (решат камера и дальномер)
+                self._enc_ref_ok = False
+                st.enc_ref = False
+                self._log("wa", "Плата: опоры энкодеров нет (NO_REF) — меряю заново, решат камера и дальномер")
+                return "retry"
+            if err:
+                self._log("wa", f"Плата не приняла позу ({'adopt' if use_adopt else 'setpos'}): {err}")
+                return "fail"                    # ADOPT_MISMATCH и т.п.
+            time.sleep(0.8)                      # «валы сдвинулись» может прийти сразу после обнуления энкодеров
+            if st.synced and self._synced_t > t0:
+                self._pose_last_adopt = use_adopt
+                self._motion_cancel.clear()
+                return "ok"
+            t_meas = time.time()                 # вторая попытка — от этого момента
+        return "fail"
+
+    def _pose_monitor_loop(self) -> None:
+        """Пока робот стоит: поза против дальномера и камеры A. Три расхождения подряд — сверка энкодерами,
+        камерой и дальномером (без тревог). Где сверка уже подтвердила позу при споре датчика — тот не дёргает."""
+        strikes = {"tof": 0, "cam": 0}
+        still_since = 0.0
+        while not self._bg_stop.wait(self.POSE_MONITOR_S):
+            try:
+                link, st = self.link, self.link.state
+                quiet = (link.connected and not link.simulated and st.synced and st.motors_held
+                         and not self._idle_busy() and not self._cal_session
+                         and not self._pose_busy and self._pose_timer is None)
+                if not quiet:
+                    still_since, strikes = 0.0, {"tof": 0, "cam": 0}
+                    continue
+                now = time.time()
+                if not still_since:
+                    still_since = now
+                    continue
+                if now - still_since < 2.0 or now - self._synced_t < 3.0:
+                    continue
+                box = getattr(self, "box", None)
+                box_h = float(box["height"]) if box else 110.0
+                fl = float(st.floor_level or 0.0)
+                pos = (float(st.x), float(st.y), float(st.z))
+                tof = float(st.tof_mm) if st.tof_ok and st.tof_mm and st.tof_mm > 0 else None
+                tm = self._tof_mute
+                if tm and (math.dist(tm[:3], pos) > 5.0 or tof is None or tm[3] is None
+                           or abs(tof - tm[3]) > self.POSE_MON_TOF_TOL):
+                    self._tof_mute = tm = None
+                if fl > 0 and tof is not None and not tm:
+                    ok = pose_keeper.tof_unders(tof, fl, pos[2], box_h, tol=self.POSE_MON_TOF_TOL)
+                    strikes["tof"] = 0 if ok else strikes["tof"] + 1
+                cm = self._cam_mute
+                if cm and math.hypot(cm[0] - pos[0], cm[1] - pos[1]) > 30.0:
+                    self._cam_mute = cm = None
+                if fl > 0 and not cm and abs(pos[0]) <= self.POSE_MON_AREA and abs(pos[1]) <= self.POSE_MON_AREA:
+                    hs = [fl - pos[2]] + ([tof, tof + box_h] if tof is not None else [])
+                    c = self._cam_platform_solve(hs, after=still_since, wait=0.0, guess=pos[:2])
+                    if c is not None and c.ok():
+                        here = c.at(fl - pos[2])
+                        off = (here is None or here[0] > pose_keeper.CAM_RMS_MAX
+                               or math.hypot(here[1] - pos[0], here[2] - pos[1]) > self.POSE_MON_CAM_TOL
+                               or c.height_says(fl - pos[2]) is False)
+                        strikes["cam"] = strikes["cam"] + 1 if off else 0
+                for k, why in (("tof", "дальномер не сходится с позой"), ("cam", "камера A видит платформу не там")):
+                    if strikes[k] >= self.POSE_STRIKES:
+                        strikes = {"tof": 0, "cam": 0}
+                        still_since = 0.0
+                        self._log("wa", f"Поза под сомнением: {why} — сверяю энкодерами, камерой и дальномером")
+                        self._pose_request(why, 0.2, monitor=True)
+                        break
+            except Exception as exc:
+                self._log("er", f"Сверка позы: {exc}")
+
+    def cmd_pose_lift(self, a: dict) -> dict:
+        """Мини-калибровка одной кнопкой: платформа низко и метки закрыты плечами — вверх кусками по
+        дальномеру (сырой ход, синхронизация не нужна, только вверх), пока камера A не увидит хотя бы
+        две метки платформы; потом поза определяется как обычно."""
+        self._require_connected()
+        st = self.link.state
+        if st.synced:
+            raise CommandError("Поза уже есть")
+        if self._idle_busy() or self._pose_busy:
+            raise CommandError("Робот занят — дождись")
+        if not st.motors_held:
+            raise CommandError("Моторы отпущены — включи их")
+        if not (st.tof_ok and st.tof_mm and st.tof_mm > 0):
+            raise CommandError("Дальномер не отвечает — вслепую поднимать не буду")
+        self._begin_op("мини-калибровка: подъём")
+        self._pose_set("checking", "Мини-калибровка: поднимаю платформу, пока камера A не увидит метки…")
+
+        def worker():
+            found, rose, why = False, 0.0, ""
+            try:
+                if not self._cv_alive() and not self.vision_starting and self.vision_cfg.get("cams"):
+                    try:
+                        self.cmd_vision_start({})
+                    except CommandError as exc:
+                        why = f"зрение не запустилось: {exc}"
+                t_v = time.time() + 25.0
+                while self.vision_starting and time.time() < t_v:
+                    time.sleep(0.3)
+                box = getattr(self, "box", None)
+                box_h = float(box["height"]) if box else 110.0
+                c_start = self._tof_clearance(3, 0.15, 1)
+                t_look = time.time()
+                for _ in range(10):
+                    if self._cancelled() or not self.link.connected:
+                        break
+                    tof = self._tof_clearance(3, 0.15, 1)
+                    hs = [float(tof), float(tof) + box_h] if tof is not None else [300.0]
+                    c = self._cam_platform_solve(hs, after=t_look, wait=3.0)
+                    # две метки — уверенно; одна (с высотой по размеру) — только когда уже поднялись: низко она
+                    # бывает наполовину закрыта тягой
+                    if c is not None and c.ok() and (c.n >= 2 or rose >= 120.0):
+                        found = True
+                        break
+                    if c_start is not None and tof is not None and tof - c_start >= self.POSE_LIFT_MAX:
+                        why = f"поднял на {tof - c_start:.0f} мм — дальше сам не поднимаю"
+                        break
+                    if tof is not None and tof >= float(self.link.state.ceil_mm or 600.0) - 40:
+                        why = "дошёл до потолка по дальномеру"
+                        break
+                    c0, c1, chunks = self._raw_lift(rise=30.0, limit=6)
+                    t_look = time.time()
+                    if c1 is not None and c_start is not None:
+                        rose = c1 - c_start
+            except Exception as exc:
+                why = str(exc)
+            finally:
+                self._end_op()
+                self._emit_state()
+            if found:
+                self._log("ap", f"Мини-калибровка: камера A видит метки платформы (подъём {rose:.0f} мм) — определяю позу")
+                self._pose_fails = 0
+                self._pose_request("мини-калибровка", 0.3)
+            else:
+                msg = f"Мини-калибровка: камера A так и не увидела двух меток ({why or f'подъём {rose:.0f} мм'})"
+                self._log("wa", msg)
+                self._pose_set("need_cal", msg + ". Поставь платформу рукой: придержи, «Отпустить моторы», "
+                                           "над коробкой в кадр камеры A, «Включить моторы»")
+        try:
+            threading.Thread(target=worker, daemon=True, name="pose-lift").start()
+        except BaseException:
+            self._end_op(); raise
+        return {"started": True}
+
+    def cmd_pose_auto(self, a: dict) -> dict:
+        """Кнопка «Определить позу»: то же, что пульт делает сам после упора, СТОП и загрузки."""
+        self._require_connected()
+        if self.auto_cfg.mode != "off" or self.picker.is_busy():
+            raise CommandError("Идёт авто-режим или захват — сначала СТОП")
+        if self._cal_session:
+            raise CommandError("Идёт калибровка редуктора — сначала «Применить» или «Сбросить»")
+        self._pose_fails = 0
+        self._pose_request("по кнопке", 0.1)
+        return {}
+
+    def _declared_bad(self, x: float, y: float, z: float) -> list:
+        """Ручная поза против датчиков (дальномер, метки камеры A)."""
+        st = self.link.state
+        box = getattr(self, "box", None)
+        box_h = float(box["height"]) if box else 110.0
+        fl = float(st.floor_level or 0.0)
+        tof = None
+        if fl > 0 and st.tof_ok:
+            c = self._tof_clearance(n=6, dt=0.1, need=3)
+            tof = float(c) if c is not None else None
+        hs = [fl - z] + ([tof, tof + box_h] if tof is not None else [])
+        cam = self._cam_platform_solve(hs, guess=(x, y)) if fl > 0 else None
+        return pose_keeper.check_declared(x, y, z, pose_keeper.Measures(floor=fl, box_h=box_h, tof=tof, cam=cam))
 
     def _on_drivers(self, drivers: dict) -> None:
         self.drivers = drivers
@@ -427,7 +993,8 @@ class RobotApp:
                   simulated=self.link.simulated, connecting=self.connecting,
                   ready=self.link.ready.is_set(), pick_state=self.picker.state,
                   auto_mode=self.auto_cfg.mode, sent=self.auto.sent_count,
-                  cycles=self.picker.cycles_done, follow=self.follow, idle=self._idle_json())
+                  cycles=self.picker.cycles_done, follow=self.follow, idle=self._idle_json(),
+                  pose=self.pose_state)
         return st
 
     def ports(self) -> list[dict]:
@@ -440,8 +1007,10 @@ class RobotApp:
         cfg = self.auto_cfg
         if d.x_mm is None or d.y_mm is None:
             return "камера не привязана к роботу"
-        if d.spread > SPREAD_LIMIT_MM:
+        if d.spread > SPREAD_LIMIT_MM and self._fixed_xy(d) is None:   # с A цель — по A, спор с B не мешает
             return f"камеры расходятся на {d.spread:.0f} мм"
+        if self._in_drop_zone(d):
+            return "в зоне сброса — уже взято"
         if d.conf < cfg.min_conf:
             return f"conf {d.conf:.2f} < {cfg.min_conf:.2f}"
         if abs(d.x_mm) > cfg.xy_limit_mm or abs(d.y_mm) > cfg.xy_limit_mm:
@@ -455,7 +1024,10 @@ class RobotApp:
 
     def _dets_json(self) -> list[dict]:
         out = []
+        g = self.cup_guide.get()
         for d in self._dets:
+            if d.x_mm is None and g is not None and set(d.cams or {}) <= {g.role}:
+                continue                         # только камера на платформе и без мм (не над коробкой, далеко) — строке нечего делать
             why = self._det_why(d)
             out.append({"id": d.id, "x": d.x_mm, "y": d.y_mm, "xr": d.x_raw, "yr": d.y_raw, "vx": d.vx, "vy": d.vy,
                         "speed": d.speed, "conf": round(d.conf, 2), "ok": not why, "why": why,
@@ -471,7 +1043,7 @@ class RobotApp:
                 "cfg": self.vision_cfg, "demo": self._demo_on(),
                 "device_label": eng.device_label if eng else "", "device_key": eng.device_key if eng else self.vision_cfg["device"],
                 "infer_ms": round(eng.inference_ms, 1) if eng else 0.0, "fps": round(self._fps, 1),
-                "total": self.fuser.total, "dets": self._dets_json(),
+                "total": self.fuser.total, "dets": self._dets_json(), "target": self._target_json(),
                 "cams": cams, "agree": self.fuser.agreement(time.time()), "overlay": self.cam_overlay,
                 "marks": self.cam_marks, "spread_limit": SPREAD_LIMIT_MM, "autocal": self.autocal,
                 "cal": {"active": bool(ok_maps), "n": sum(c["map"]["n"] for c in cams), "pending": bool(self.cam_marks)},
@@ -481,7 +1053,8 @@ class RobotApp:
                 "models": list(available_models())}
 
     # ---------- параметры захвата живут в файле, а не только в памяти
-    PARAM_FIELDS = ("z_approach", "z_pick", "drop_x", "drop_y", "drop_z", "use_vacuum", "firmware_cycle", "align_before_pick")
+    PARAM_FIELDS = ("z_approach", "z_pick", "drop_x", "drop_y", "drop_z", "use_vacuum", "firmware_cycle", "align_before_pick",
+                    "vacuum_early", "grip_dwell_s", "grip_floor_mm", "grip_slow_mm", "grip_feed")
 
     def _load_params(self) -> None:
         try:
@@ -923,7 +1496,8 @@ class RobotApp:
     def _require_synced(self) -> None:
         self._require_connected()
         if not self.link.state.synced:
-            raise CommandError("Нет синхронизации — нажми SetPos. Её сбрасывают СТОП, raw jog, тест моторов и переподключение")
+            raise CommandError("Нет синхронизации. После упора или СТОП — «Принять факт как позицию» (плечи по энкодерам) "
+                               "или «Поза по камерам». SetPos по полям — только если платформа точно в этой точке")
 
     def _zrange(self) -> tuple:
         """Зона по Z как (верх, низ) независимо от того, в каком порядке её ввели."""
@@ -960,7 +1534,7 @@ class RobotApp:
             self.link.connect_simulated()
             self.emit("connected", {"ok": True, "port": "SIMULATOR"})
             self._emit_state()
-            return {"ok": True}
+            return {"ok": True}                  # симулятору позу задают SetPos: камер и дальномера у него нет
         port = a.get("port") or find_arduino()
         if not port:
             raise CommandError("Плата не найдена среди портов — подключи её или включи симулятор")
@@ -973,6 +1547,12 @@ class RobotApp:
             self.emit("connected", {"ok": ok, "port": port})
             self._emit_state()
             if ok:
+                self._pose_set("unknown", "")
+                self._pose_fails = 0
+                # плата при открытии порта перезагружается и шлёт «ready» — по нему и определим позу;
+                # не прислала (не сбрасывается по DTR) — всё равно определим
+                self._pose_request("подключение", 4.0)
+                self.link.set_tof_check(0.0)   # сверку с дальномером в покое ведёт пульт — он знает про коробку
                 self.link.status()     # плата скажет, есть ли у неё SetPos, поза и очередь
                 self.link.info()       # пределы, редуктор, состояние защит
                 self.link.request_sag()  # карта просадки нужна пульту: без неё «факт» по
@@ -988,16 +1568,30 @@ class RobotApp:
 
     def cmd_disconnect(self, a: dict) -> dict:
         self._stop_vision_auto()
+        self._pose_cancel()
+        self._pose_fails = 0
         self.link.disconnect()
+        self._pose_set("unknown", "")
         self._emit_state()
         return {}
 
     # ---------- движение
     def cmd_setpos(self, a: dict) -> dict:
+        """SetPos по полям — запасной путь: плата обнулит энкодеры в объявленной точке, и если платформа
+        не там, сбита будет и поза, и опора энкодеров. Поэтому сначала сверка с дальномером и камерой A;
+        не сходится — отказ (force — «я точно поставил платформу сюда»)."""
         self._require_connected()
         x, y, z = self._num(a, "x", 0), self._num(a, "y", 0), self._num(a, "z", self.link.state.z_home)
         self._check_point(x, y, z)
         self._idle_refuse()
+        if not a.get("force"):
+            bad = self._declared_bad(x, y, z)
+            if bad:
+                raise CommandError("SetPos не сходится с датчиками: " + "; ".join(bad)
+                                   + ". Поза определяется сама — «Определить позу». Если платформа точно в этой "
+                                   "точке — нажми SetPos ещё раз в течение 10 с")
+        else:
+            self._log("wa", f"SetPos ({x:+.1f}, {y:+.1f}, {z:.1f}) — вручную, без сверки с датчиками")
         self.link.setpos(x, y, z, wait=0)
         self._motion_cancel.clear()               # новая синхронизация — старая отмена не действует
         return {}
@@ -1102,6 +1696,7 @@ class RobotApp:
 
     def cmd_test(self, a: dict) -> dict:
         self._require_connected()
+        self._test_running = True                # поза — после теста (по его «done»), не посреди
         self.link.motor_test()
         return {}
 
@@ -1304,6 +1899,8 @@ class RobotApp:
         st = self.link.state
         if st.moving or st.queue:
             raise CommandError("Робот едет — дождись остановки")
+        if self._pose_busy:
+            raise CommandError("Пульт сейчас сам определяет позу — дождись")
         if not st.tof_ok:
             raise CommandError("Дальномер не отвечает")
         if st.floor_level <= 0:
@@ -1312,8 +1909,38 @@ class RobotApp:
         if clearance is None:
             raise CommandError("Дальномер не видит полотно")
         z = round(st.floor_level - clearance, 1)
-        x = self._num(a, "x", st.x if st.synced else 0.0)
-        y = self._num(a, "y", st.y if st.synced else 0.0)
+        under = 0.0                                          # что под дальномером: пол (0) или крышка коробки
+        if a.get("x") not in (None, "") and a.get("y") not in (None, ""):
+            x, y = self._num(a, "x"), self._num(a, "y")
+        elif st.synced:
+            x, y = st.x, st.y
+            box = getattr(self, "box", None)                 # пол или крышка — какая гипотеза ближе к Z платы
+            bh = float(box["height"]) if box else 110.0
+            under = min((0.0, bh), key=lambda u: abs(st.floor_level - clearance - u - float(st.z)))
+            z = round(st.floor_level - clearance - under, 1)
+        else:
+            # без позы X = Y = 0 было бы выдумкой: по меткам камеры A (их высота — просвет, + коробка),
+            # иначе по энкодерам, если их опора цела
+            box = getattr(self, "box", None)
+            c = self._cam_platform_solve([float(clearance), float(clearance) + (float(box["height"]) if box else 110.0)])
+            fits = [u for u in (0.0, float(box["height"]) if box else 110.0)
+                    if c is not None and c.ok() and c.height_says(float(clearance) + u)]
+            if len(fits) == 1:                               # метки выбрали: под датчиком пол или крышка
+                under = fits[0]
+                here = c.at(float(clearance) + under)
+                x, y = here[1], here[2]
+                z = round(st.floor_level - clearance - under, 1)
+            elif self._enc_ref_ok and st.enc_ref is not False and st.actual_xyz is not None:
+                x, y = round(st.actual_xyz[0], 1), round(st.actual_xyz[1], 1)
+                bh = float(box["height"]) if box else 110.0
+                fit = pose_keeper.tof_unders(float(clearance), st.floor_level, float(st.actual_xyz[2]), bh)
+                if len(fit) != 1:
+                    raise CommandError("Дальномер не сходится с Z энкодеров ни для пола, ни для крышки. " + self.POSE_CAL_HINT)
+                under = fit[0]
+                z = round(st.floor_level - clearance - under, 1)
+            else:
+                raise CommandError("X/Y неизвестны: камера A не видит меток платформы, энкодерам без проверки верить "
+                                   "нельзя. " + self.POSE_CAL_HINT)
         try:
             self._check_point(x, y, z)
         except CommandError:
@@ -1324,24 +1951,29 @@ class RobotApp:
             if a.get("lift") is False:
                 raise CommandError(f"Просвет {clearance} мм — платформа ниже рабочей зоны (Z={z:.0f}, модель "
                                    f"доходит до Z≈{reach}). Нажми «▲ Поднять» и привяжи ещё раз")
-            return self._lift_then_sync(x, y, reach, clearance)
-        return self._sync_by_tof(x, y, clearance)
+            return self._lift_then_sync(x, y, reach, clearance, under)
+        if not a.get("force"):
+            bad = self._declared_bad(x, y, z)
+            if bad:
+                raise CommandError("Высота по датчику не сходится с камерой: " + "; ".join(bad)
+                                   + ". «Определить позу» решит сама")
+        return self._sync_by_tof(x, y, clearance, under)
 
-    def _sync_by_tof(self, x: float, y: float, clearance: int) -> dict:
+    def _sync_by_tof(self, x: float, y: float, clearance: int, under: float = 0.0) -> dict:
         st = self.link.state
-        z = round(st.floor_level - clearance, 1)
+        z = round(st.floor_level - clearance - under, 1)
         self._idle_refuse()
         self.link.setpos(x, y, z, wait=0)
         self._motion_cancel.clear()
-        self._log("ap", f"Привязка по дальномеру: просвет {clearance} мм при уровне пола "
-                        f"{st.floor_level:.0f} → Z={z}")
+        self._log("ap", f"Привязка по дальномеру: просвет {clearance} мм"
+                        f"{f' над коробкой {under:.0f}' if under else ''} при уровне пола {st.floor_level:.0f} → Z={z}")
         self.toast(f"Высота по датчику: Z={z} (просвет {clearance} мм)", "ok")
         self._emit_state()
         return {"x": x, "y": y, "z": z, "clearance": clearance}
 
-    def _lift_then_sync(self, x: float, y: float, reach: int, clearance: int) -> dict:
+    def _lift_then_sync(self, x: float, y: float, reach: int, clearance: int, under: float = 0.0) -> dict:
         """Платформа ниже зоны модели: поднять сырым ходом с запасом 15 мм внутрь зоны и привязать."""
-        target = self.link.state.floor_level - reach + 15
+        target = self.link.state.floor_level - reach + 15 - under          # просвет по дальномеру
         self._begin_op("привязка по дальномеру")
 
         def worker():
@@ -1354,12 +1986,12 @@ class RobotApp:
                 if c2 is None:
                     raise CommandError("дальномер не видит полотно после подъёма")
                 try:
-                    self._check_point(x, y, round(self.link.state.floor_level - c2, 1))
+                    self._check_point(x, y, round(self.link.state.floor_level - c2 - under, 1))
                 except CommandError:
                     raise CommandError(f"поднял на {chunks} шаг(ов), просвет {c0} → {c2} мм, "
                                        "но платформа всё ещё ниже зоны — нажми ещё раз")
                 self._log("ap", f"Подъём до зоны модели: просвет {c0} → {c2} мм за {chunks} шаг(ов)")
-                self._sync_by_tof(x, y, c2)
+                self._sync_by_tof(x, y, c2, under)
             except Exception as exc:
                 self._log("er", f"Высота по датчику: {exc}")
                 self.toast(f"Высота по датчику: {exc}", "crit")
@@ -1423,6 +2055,7 @@ class RobotApp:
                 if c0 is not None and c is not None:
                     self._log("ap", f"Подъём: просвет {c0} → {c} мм за {chunks} шаг(ов)")
                     self.toast(f"Поднял: просвет {c0} → {c} мм", "ok")
+                    self._pose_request("подъём", 1.0)
                 else:
                     self._log("ap", f"Подъём вслепую: {chunks} шаг(ов) по {self.LIFT_CHUNK} имп — дальномер не отвечает")
                     self.toast("Поднял вслепую (дальномер не отвечает)", "warn")
@@ -1593,6 +2226,9 @@ class RobotApp:
             raise CommandError("Нечего применять")
         # Поля независимы: Z-границы уходят как введены, зона — между ними (прошивка 3.1).
         self.link.set_limits(save=bool(a.get("save")), **kw)
+        if "gear" in kw or "motor_dir" in kw:
+            self._enc_ref_ok = False
+            self.link.state.enc_ref = False
         return {}
 
     def cmd_limits_max(self, a: dict) -> dict:
@@ -1603,6 +2239,7 @@ class RobotApp:
     def cmd_limits_reset(self, a: dict) -> dict:
         self._require_connected()
         self.link.reset_limits()
+        self._enc_ref_ok = False
         return {}
 
     def cmd_save(self, a: dict) -> dict:
@@ -1616,6 +2253,7 @@ class RobotApp:
         if not (0.1 <= g <= 200):
             raise CommandError("Редуктор: 0.1 … 200")
         self.link.set_gear(g, save=bool(a.get("save")))
+        self._enc_ref_ok = False                 # новый редуктор — те же счёты энкодера значат другие углы
         return {}
 
     def _geo_now(self) -> list:
@@ -1638,6 +2276,7 @@ class RobotApp:
         if not kw:
             raise CommandError("Нечего применять")
         self.link.set_geometry(save=bool(a.get("save")), **kw)
+        self._enc_ref_ok = False                 # другая геометрия — поза по энкодерам только с проверкой камерой
         return {}
 
     def cmd_current(self, a: dict) -> dict:
@@ -1663,8 +2302,14 @@ class RobotApp:
 
     def cmd_enable(self, a: dict) -> dict:
         self._require_connected()
-        self.link.enable_motors(bool(a.get("on", True)))
+        on = bool(a.get("on", True))
+        self.link.enable_motors(on)
         self.link.state.synced = False
+        if on:                                   # плечи могли сдвинуть рукой — энкодеры это видели
+            self._pose_fails = 0
+            self._pose_request("моторы включены", 1.0)
+        else:
+            self._pose_set("released", "Моторы отпущены — поза определится сама, когда их включат")
         self._emit_state()
         return {}
 
@@ -2034,6 +2679,7 @@ class RobotApp:
         motor = int(self._num(a, "motor", 0))
         if motor not in (0, 1, 2, 3):
             raise CommandError("Мотор: 0 (все), 1, 2 или 3")
+        self._cal_session = True                 # калибровка по энкодерам драйверов: позу сами не трогаем
         self.link.raw(motor, steps)
         return {}
 
@@ -2068,11 +2714,15 @@ class RobotApp:
         if which not in ("top", "bottom"):
             raise CommandError("which: top | bottom")
         self._drv_wait = which
+        self._cal_session = True
         self.link.request_drivers()
         return {"pending": True}
 
     def cmd_cal_reset(self, a: dict) -> dict:
         self.cal.reset()
+        if self._cal_session:
+            self._cal_session = False
+            self._pose_request("калибровка сброшена", 1.0)
         self.emit("cal", self._cal_json())
         return {}
 
@@ -2095,6 +2745,7 @@ class RobotApp:
         res = self._cal_compute(a)
         cal = self._cal_json()
         self._cal_pending_z = cal["z_now"] if cal["z_now"] is not None else res.z_bottom
+        self._enc_ref_ok = False                 # новый редуктор и зона; SetPos после записи создаст опору заново
         self.link.enable_motors(True)
         self.link.set_limits(z_min=res.z_min, z_max=res.z_max, z_home=res.z_home, gear=res.gear, save=True)
         return cal
@@ -2109,7 +2760,10 @@ class RobotApp:
             self._require_connected()
             self.link.set_gear(self.cal_quick_gear, save=True)
             self.link.state.synced = False
+            self._enc_ref_ok = False             # тот же счёт энкодера теперь — другой угол: позу решат камера и дальномер
+            self.link.state.enc_ref = False
             self._emit_state()
+            self._pose_request("редуктор изменён", 2.0)
         return {"gear": self.cal_quick_gear, "gear_now": gear_now}
 
     def cmd_cal_dir_test(self, a: dict) -> dict:
@@ -2117,6 +2771,7 @@ class RobotApp:
         motor = int(self._num(a, "motor"))
         if motor not in (1, 2, 3):
             raise CommandError("Мотор 1, 2 или 3")
+        self._cal_session = True
         self.link.send({"type": "raw", "motor": motor, "steps": 80, "rel": True}, with_id=False)
         self.link.state.synced = False
         return {}
@@ -2127,6 +2782,8 @@ class RobotApp:
         if not (isinstance(dirs, list) and len(dirs) == 3):
             raise CommandError("dirs: три знака ±1")
         self.link.set_limits(motor_dir=[1 if int(v) >= 0 else -1 for v in dirs], save=bool(a.get("save")))
+        self._enc_ref_ok = False                 # другой знак мотора — те же счёты энкодера, другие углы
+        self.link.state.enc_ref = False
         return {}
 
     # ---------- зрение: одна или несколько верхних камер (роли A, B…) и слияние их детекций
@@ -2603,10 +3260,20 @@ class RobotApp:
             conf=tr.conf, color=id_color(tr.gid), gid=tr.gid, cam=prim.cam, t=tr.t, edge=prim.edge,
             cams=cams, spread=max(tr.spread, tr.conflict))
 
+    DROP_ZONE_MM = 90.0          # печенья на полу у точки сброса — уже взятые (камера видит их «на высоте коробки»)
+
+    def _in_drop_zone(self, d) -> bool:
+        if d.x_mm is None or d.y_mm is None:
+            return False
+        cfg = self.pick_cfg
+        return math.hypot(float(d.x_mm) - cfg.drop_x, float(d.y_mm) - cfg.drop_y) <= self.DROP_ZONE_MM
+
     def _auto_ok(self, d) -> bool:
         # spread — и расхождение внутри печенья, и конфликт с печеньем другой камеры рядом:
         # одно печенье, которое камеры видят в разных местах, брать нельзя ни по одной из них
-        return d.x_mm is not None and d.y_mm is not None and d.spread <= SPREAD_LIMIT_MM
+        # с A — без этой проверки: общая точка почти целиком по A (у B вес в ~40 раз меньше), см. _fixed_xy
+        return (d.x_mm is not None and d.y_mm is not None and not self._in_drop_zone(d)
+                and (d.spread <= SPREAD_LIMIT_MM or self._fixed_xy(d) is not None))
 
     def _apply_maps(self) -> None:
         """Привязки → движкам (пиксель → мм) и веса камер → слиянию."""
@@ -2624,7 +3291,9 @@ class RobotApp:
             self.fuser.set_sigma(role, pm.sigma())
             self.fuser.set_footprint(role, pm.footprint(*e.frame_size) if pm.ok else [])
 
-    PLATFORM_SIGMA_MM = 6.0         # камера на платформе: модель присоски ±4 мм в снятом диапазоне дальномера
+    # камера на платформе: модель присоски ±4 мм по своим кадрам, но наклон платформы зависит от позы —
+    # над печеньями 2026-10-07 от A расходилась на 3…15 мм; вес маленький, чтобы не тянула точку A
+    PLATFORM_SIGMA_MM = 15.0
 
     def _platform_mm(self, role: str, px: float, py: float, size) -> Optional[tuple]:
         """Пиксель кадра камеры на платформе → мм робота (как клик-наведение). Нет позы, едем, нет дальномера,
@@ -2632,12 +3301,21 @@ class RobotApp:
         st = self.link.state
         if not st.synced or st.moving or st.queue:
             return None
+        # печенья лежат на коробке: дальномер видит пол — модель кладёт их на пол, ошибка в разы больше печенья
+        box = getattr(self, "box", None)
+        lid = float(st.floor_level) - float(st.z) - (float(box["height"]) if box else 110.0)
+        if not (st.tof_ok and st.tof_mm and st.floor_level > 0 and abs(float(st.tof_mm) - lid) < 15):
+            return None
         try:
             W, H = size
             q = self._aim_point(role, px / float(W), py / float(H), {})
         except Exception:
             return None
+        if math.hypot(q["sx"] - st.x, q["sy"] - st.y) > self.PLATFORM_NEAR_MM:
+            return None                          # издалека наискосок — десятки мм ошибки
         return (round(q["sx"], 1), round(q["sy"], 1))
+
+    PLATFORM_NEAR_MM = 120.0     # дальше от оси присоски B ошибалась на 10…30 мм (замер 2026-10-07)
 
     def _draw_cam_overlay(self, role: str, img, s: float, others: list) -> None:
         ov = self.cam_overlay
@@ -3076,16 +3754,65 @@ class RobotApp:
         for d in dets:
             if d.id == det_id:
                 return d
+        t = self._target
+        if t and t["id"] == det_id and time.time() - t["t"] < self.TARGET_KEEP_S:
+            # над печеньем платформа закрыла его от верхней камеры — берём запомненную точку
+            return types.SimpleNamespace(id=det_id, x_mm=t["x"], y_mm=t["y"], conf=t["conf"], spread=0.0,
+                                         cams={t["src"]: {"x": t["x"], "y": t["y"], "conf": t["conf"]}}, kept=True)
         raise CommandError("Это печенье уже вышло из кадра")
 
+    TARGET_KEEP_S = 600.0        # запомненная цель живёт столько; печенья сами не ползают
+    TARGET_SHADOW_MM = 160.0     # платформа ближе — верхняя камера видит печенье не целиком
+
+    def _fixed_xy(self, d) -> Optional[tuple]:
+        """Координаты печенья по неподвижной камере (A), если она его видит: (x, y, роль).
+        Камера на платформе смотрит наискосок, наклон платформы зависит от позы — замер 2026-10-07 по пяти
+        печеньям: от A расходится на 3…15 мм, а поза платформы по меткам в кадре A — в пределах 1…3 мм.
+        Поэтому цель — по A, а B только держит печенье в списке, когда A его не видит."""
+        g = self.cup_guide.get()
+        for role, m in (getattr(d, "cams", None) or {}).items():
+            if g is not None and role == g.role:
+                continue
+            if m.get("x") is not None and m.get("y") is not None and self._map(role).ok:
+                return float(m["x"]), float(m["y"]), role
+        return None
+
     def _det_target(self, a: dict):
-        """Печенье для движения: с координатами робота и без спора камер."""
+        """Печенье для движения: точка по неподвижной камере, иначе по общей оценке без спора камер.
+        Запоминается как цель — строка пропадёт, когда платформа закроет печенье."""
         d = self._det_by_id(a)
-        if d.x_mm is None or d.y_mm is None:
-            raise CommandError(f"ID {d.id}: камера, которая его видит, не привязана к роботу")
-        if d.spread > SPREAD_LIMIT_MM:
-            raise CommandError(f"ID {d.id}: камеры расходятся на {d.spread:.0f} мм — проверь привязку")
-        return d
+        fx = self._fixed_xy(d)
+        old, st = self._target, self.link.state
+        if (fx is not None and old and old["id"] == d.id and old.get("fixed")
+                and math.hypot(st.x - old["x"], st.y - old["y"]) < self.TARGET_SHADOW_MM):
+            # платформа рядом с печеньем закрывает его от A частично — рамка уже, центр съезжает
+            # (2026-10-07: на 18 мм); точка, снятая до подлёта, вернее
+            fx = (old["x"], old["y"], old["src"])
+        if fx is not None:
+            x, y, src = fx
+        else:
+            if d.x_mm is None or d.y_mm is None:
+                raise CommandError(f"ID {d.id}: камера, которая его видит, не привязана к роботу")
+            if d.spread > SPREAD_LIMIT_MM:
+                raise CommandError(f"ID {d.id}: камеры расходятся на {d.spread:.0f} мм — проверь привязку")
+            x, y = float(d.x_mm), float(d.y_mm)
+            src = next(iter(getattr(d, "cams", None) or {"?": 0}))
+        t = types.SimpleNamespace(id=d.id, x_mm=round(x, 1), y_mm=round(y, 1), conf=float(d.conf), src=src,
+                                  fixed=fx is not None)
+        self._target = {"id": t.id, "x": t.x_mm, "y": t.y_mm, "conf": round(t.conf, 2), "src": src,
+                        "fixed": t.fixed, "t": time.time()}
+        return t
+
+    def cmd_target_clear(self, a: dict) -> dict:
+        self._target = None
+        self.emit("vision", self._vision_json())
+        return {}
+
+    def _target_json(self) -> Optional[dict]:
+        t = self._target
+        if not t or time.time() - t["t"] >= self.TARGET_KEEP_S:
+            return None
+        return {k: t[k] for k in ("id", "x", "y", "conf", "src", "fixed")}
 
     # ---------- привязка камер к роботу (у каждой камеры своя: пиксель → мм робота)
     def _maps_changed(self) -> None:
@@ -4031,55 +4758,37 @@ class RobotApp:
             raise CommandError("Робот едет — дождись остановки")
         if st.floor_level <= 0:
             raise CommandError("Уровень пола не задан")
+        if not self._cv_alive():
+            raise CommandError("Зрение не запущено — камере не по чему искать метки")
         clearance = self._tof_clearance()
         if clearance is None:
             raise CommandError("Дальномер не видит полотно — высоту не взять")
-        under = self._num(a, "under", 0.0)                  # высота того, что под дальномером (коробка), мм
-        clearance = clearance + under
-        obs = []
-        for role, eng in self.engines.items():
-            pj = self._map(role).proj
-            fr = self.latest_raw_frame(role)
-            if not pj or fr is None:
-                continue
-            P, k1, marks = np.array(pj["P"], float), float(pj["k1"]), pj["marks"]
-            hm = clearance + float(pj.get("top", 0.0))           # в проекции высота — метки над полотном
-            W, H = eng.frame_size
-            for mid, ms in find_aruco(fr, every=True).items():
-                if str(mid) in marks:
-                    for m in ms:
-                        obs.append((P, k1, W, H, marks[str(mid)], hm, np.array([m["cx"], m["cy"]])))
-        if len(obs) < 2:
+        # что под дальномером: пол или крышка коробки. Не сказали — пробуем оба, метки выберут
+        # (высота меток меняет их расстановку в кадре); кнопка в пульте не знает, где платформа
+        box = getattr(self, "box", None)
+        unders = ([self._num(a, "under")] if a.get("under") not in (None, "")
+                  else [0.0, float(box["height"]) if box else 110.0])
+        c = self._cam_platform_solve([clearance + u for u in unders])
+        if c is None:
             raise CommandError("Камеры не видят метки платформы (нужна автопривязка и хотя бы две метки в кадрах)")
-
-        def res(p):
-            out = []
-            for P, k1, W, H, mk, hm, u in obs:
-                pr = project(P, k1, np.array([(p[0] + mk[0], p[1] + mk[1], hm)]), W, H)[0]
-                out += list(pr - u)
-            return np.array(out)
-        from scipy.optimize import least_squares
-        # одинаковые номера бывают и на листе на полу — выкидываем метку, которая не сходится с остальными
-        while True:
-            sol = least_squares(res, [st.x if st.synced else 0.0, st.y if st.synced else 0.0])
-            r = res(sol.x)
-            per = np.hypot(r[0::2], r[1::2])
-            if len(obs) <= 2 or per.max() <= max(8.0, 3.0 * float(np.median(per))):
-                break
-            obs.pop(int(np.argmax(per)))
-        rms = float(np.sqrt(np.mean(r ** 2)))
-        if not np.all(np.isfinite(r)) or rms > 12.0:
+        h, rms, x, y = c.best
+        n = c.n
+        if len(unders) > 1 and c.height_says(h) is not True:
+            raise CommandError("По меткам не понять, пол или крышка коробки под дальномером — "
+                               "сдвинь платформу так, чтобы датчик был явно над коробкой или над полом")
+        if not math.isfinite(rms) or rms > 12.0:
             raise CommandError(f"Метки не сошлись (невязка {rms:.0f} px) — поза по камерам ненадёжна")
-        x, y, z = round(float(sol.x[0]), 1), round(float(sol.x[1]), 1), round(st.floor_level - clearance, 1)
+        under = h - clearance
+        z = round(st.floor_level - h, 1)
         self._check_point(x, y, z)
         self._idle_refuse()
         self.link.setpos(x, y, z, wait=0)
         self._motion_cancel.clear()
-        self._log("ap", f"Поза по камерам: ({x:+.1f}, {y:+.1f}), Z={z} по дальномеру {clearance} мм, "
-                        f"меток {len(obs)}, невязка {rms:.1f} px")
+        self._log("ap", f"Поза по камерам: ({x:+.1f}, {y:+.1f}), Z={z} по дальномеру {clearance:.0f} мм"
+                        f"{f' + коробка {under:.0f}' if under else ' (под ним пол)'}, меток {n}, невязка {rms:.1f} px")
         self.toast(f"Поза по камерам: X {x:+.0f}, Y {y:+.0f}, Z {z:.0f}", "ok")
         self._emit_state()
-        return {"x": x, "y": y, "z": z, "marks": len(obs), "rms_px": round(rms, 1)}
+        return {"x": x, "y": y, "z": z, "marks": n, "rms_px": round(rms, 1)}
 
     # ---------- карта просадки заново: объезд сеткой, только дальномер
     @staticmethod
@@ -5045,12 +5754,18 @@ class RobotApp:
         d = self._det_target(a)
         if not self.auto.in_workspace(d.x_mm, d.y_mm):
             raise CommandError(f"({d.x_mm:+.1f}, {d.y_mm:+.1f}) мм вне предела ±{self.auto_cfg.xy_limit_mm:.0f}")
+        st = self.link.state
+        if st.z > self.pick_cfg.z_approach + 2:          # низко (присоска у печенья) — сначала строго вверх
+            self._move_segmented(st.x, st.y, self.pick_cfg.z_approach)
         self._move_segmented(d.x_mm, d.y_mm, self.pick_cfg.z_approach)
-        self._log("ap", f"[MOVE] ID={d.id} → ({d.x_mm:+.1f}, {d.y_mm:+.1f})")
+        self._log("ap", f"[MOVE] ID={d.id} → ({d.x_mm:+.1f}, {d.y_mm:+.1f}) по камере {d.src}"
+                        + ("" if d.fixed else " — её точность ±15 мм; «захватить» сначала посмотрит верхней камерой"))
+        self.emit("vision", self._vision_json())
         return {}
 
     def cmd_det_pick(self, a: dict) -> dict:
         self._require_synced()
+        self._require_free()
         d = self._det_target(a)
         problem = self.pick_cfg.validate(*self._zrange())
         if problem:
@@ -5058,12 +5773,82 @@ class RobotApp:
         if self.picker.is_busy():
             raise CommandError("Предыдущий цикл захвата ещё не завершён")
         self._idle_refuse()
+        if not d.fixed:
+            return self._pick_after_look(d)
+        self._pick_start(d)
+        return {}
+
+    def _pick_start(self, d) -> None:
         self._motion_cancel.clear()
         if not self.picker.start(d.x_mm, d.y_mm, d.id):
             raise CommandError("Команда захвата не ушла")
         self.auto.picked_ids.add(d.id)
-        self._log("ap", f"[PICK] ID={d.id} → ({d.x_mm:+.1f}, {d.y_mm:+.1f})")
-        return {}
+        self._log("ap", f"[PICK] ID={d.id} → ({d.x_mm:+.1f}, {d.y_mm:+.1f}) по камере {d.src}")
+
+    LOOK_GATE_MM = 30.0          # B ошибается до ~15 мм; дальше 30 — уже другое печенье
+
+    def _pick_after_look(self, d) -> dict:
+        """
+        Печенье видит только камера на платформе (±15 мм — мимо присоски). Платформу — к точке сброса
+        за коробкой на высоте подлёта: оттуда верхняя камера видит всю коробку; брать по её точке.
+        """
+        self._require_free()
+        cfg = self.pick_cfg
+        px, py, z = float(cfg.drop_x), float(cfg.drop_y), float(cfg.z_approach)
+        self._check_point(px, py, z)
+        self._begin_op("захват: смотрю верхней камерой")
+
+        def find():
+            with self._frame_lock:
+                dets = list(self._dets)
+            best = None
+            for e in dets:
+                fx = self._fixed_xy(e)
+                if fx is None:
+                    continue
+                dist = math.hypot(fx[0] - d.x_mm, fx[1] - d.y_mm)
+                if dist <= self.LOOK_GATE_MM and (best is None or dist < best[0]):
+                    best = (dist, e)
+            return best
+
+        def worker():
+            found, failed = None, ""
+            try:
+                self._go_flat(px, py, z, "Отвод платформы за коробку")
+                time.sleep(1.5)                          # трекер успевает разглядеть открывшиеся печенья
+                t_end = time.time() + 3.0
+                while (found := find()) is None and time.time() < t_end and not self._cancelled():
+                    time.sleep(0.3)
+            except Exception as exc:
+                failed = str(exc)
+            finally:
+                self._end_op()
+                self._emit_state()
+            try:
+                if failed:
+                    raise CommandError(failed)
+                if self._cancelled():
+                    return
+                if found is None:
+                    raise CommandError(f"верхняя камера не видит печенья в {self.LOOK_GATE_MM:.0f} мм от точки камеры B "
+                                       f"({d.x_mm:+.0f}, {d.y_mm:+.0f}) — не беру")
+                dist, e = found
+                t = self._det_target({"id": e.id})
+                if self.picker.is_busy():
+                    raise CommandError("цикл захвата уже идёт")
+                self._log("ap", f"[PICK] ID={d.id}: верхняя камера видит его как ID {e.id}, поправка {dist:.0f} мм")
+                self._pick_start(t)
+            except CommandError as exc:
+                self._log("er", f"[PICK] ID={d.id}: {exc}")
+                self.toast(f"Захват ID {d.id}: {exc}", "crit")
+
+        try:
+            threading.Thread(target=worker, daemon=True, name="pick-look").start()
+        except BaseException:
+            self._end_op(); raise
+        self._log("ap", f"[PICK] ID={d.id} видит только камера {d.src} — отвожу платформу за коробку, "
+                        f"чтобы взять по верхней камере")
+        return {"look": True}
 
     # ---------- фон: слежение за энкодерами
     def _follow_loop(self) -> None:
@@ -5095,9 +5880,33 @@ class RobotApp:
                 self._log("er", f"Цикл захвата: {exc}")
                 self.picker.abort()
 
+    def _pick_guard(self, low: bool) -> None:
+        """Медленный участок захвата: защита пола и подача — на время, потом прежние (без записи в плату).
+        Плата обрабатывает команды по порядку: config уходит раньше хода, под которым она нужна."""
+        st, cfg = self.link.state, self.pick_cfg
+        if low:
+            self._pick_guard_saved = (float(st.floor_mm or 100.0), float(st.feed or 0.0), int(st.ramp or 0))
+            self.link.send({"type": "config", "floor": float(cfg.grip_floor_mm), "feed": float(cfg.grip_feed)}, with_id=False)
+            self._log("ap", f"Захват: последние {cfg.grip_slow_mm:.0f} мм — {cfg.grip_feed:.0f} мм/с, защита пола "
+                            f"{cfg.grip_floor_mm:.0f} мм (была {self._pick_guard_saved[0]:.0f})")
+            return
+        saved, self._pick_guard_saved = self._pick_guard_saved, None
+        if saved is None:
+            return
+        floor0, feed0, ramp0 = saved
+        if st.synced and not st.moving:
+            self.link.send({"type": "config", "floor": floor0, **({"feed": feed0} if feed0 else {})}, with_id=False)
+            self._log("ap", f"Захват: защита пола снова {floor0:.0f} мм, подача {feed0:.0f} мм/с")
+        else:
+            # упор: плата ≈2 с отводит плечи и отвечает BUSY_STALL — возвращаем с повторами в фоне
+            threading.Thread(target=self._restore_cfg, args=(floor0, feed0 or None, ramp0 or None, "Захват"),
+                             daemon=True, name="pick-guard").start()
+
     def _on_pick_finish(self, cookie_id, ok: bool, error: str) -> None:
         """Результат цикла: в «взятые» попадают только подтверждённые."""
         self.auto.in_flight_id = None
+        if self._target and self._target["id"] == cookie_id:
+            self._target = None                      # платформа у сброса — верхняя камера снова видит всё сама
         if ok and cookie_id is not None:
             self.auto.picked_ids.add(cookie_id)
             self._log("ap", f"[PICK] ID={cookie_id}: цикл завершён")

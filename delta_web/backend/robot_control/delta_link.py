@@ -160,6 +160,9 @@ class RobotState:
     shaft_max_deg: float = 0.0     # максимум ошибки вала за последнее движение (телеметрия сторожа)
     last_stall: str = ""           # описание последнего упора
     restored: str = ""             # как плата восстановила позу при загрузке (3.6)
+    boot_ref: str = ""             # 3.8: при неудачном восстановлении опора энкодеров сохранена ("kept") или нет ("none")
+    enc_t: float = 0.0             # когда пришли последние углы плеч по энкодерам (time.time)
+    enc_ref: Optional[bool] = None # 3.8 info: опора энкодеров годна для adopt (None — плата не сообщает)
     fix_passes: int = 0            # сколько проходов подгона было в последнем done
     enc_live: bool = False         # последние энкодеры — из опроса в покое, не после движения
     motors_held: bool = True       # False после «отпустить моторы»: плечи можно двигать рукой
@@ -448,6 +451,10 @@ class DeltaLink:
             st.firmware = str(msg["fw"])
         if status == "ready":
             st.restored = str(msg.get("restored", ""))
+            st.boot_ref = str(msg.get("ref", ""))
+            st.enc_ref = (msg.get("ref") == "kept") if "ref" in msg else None
+        if "enc_ref" in msg:
+            st.enc_ref = bool(msg["enc_ref"])
 
         if status == "current_ok":
             st.current_ma = int(msg.get("ma", st.current_ma))
@@ -509,9 +516,9 @@ class DeltaLink:
                 st.queue = 0
                 self._fail_pending("STOPPED")
             if status == "ready":
-                # плата перезагрузилась (watchdog, питание, прошивка): её позиция — по умолчанию, не наша
+                # плата перезагрузилась (watchdog, питание, прошивка): позиция — только если сама восстановила
                 st.moving = False
-                st.synced = False
+                st.synced = bool(msg.get("synced"))
                 st.queue = 0
                 self.last_error = "REBOOT"
                 self._fail_pending("REBOOT")
@@ -589,21 +596,12 @@ class DeltaLink:
                 st.encoder = tuple(int(v) for v in msg["enc"])
                 st.enc_err_pulses = tuple(float(v) for v in msg.get("err", (0, 0, 0)))
                 if isinstance(msg.get("ang"), list) and len(msg["ang"]) == 3:
-                    st.actual_angles = tuple(float(v) for v in msg["ang"])
-                    from .delta_kinematics import DeltaKinematics
-                    kin = getattr(self, "_kin", None) or DeltaKinematics()
-                    self._kin = kin
-                    xyz = kin.forward(st.actual_angles, guess=(st.x, st.y, st.z))
-                    if xyz is not None:
-                        # Плата вычитает поправку карты просадки внутри обратной задачи,
-                        # поэтому прямая задача здесь возвращает Z ниже номинального ровно
-                        # на эту поправку. Возвращаем её обратно, иначе «факт» расходится
-                        # с координатами платы на всю карту.
-                        xyz = (xyz[0], xyz[1], xyz[2] + self._sag_at(xyz[0], xyz[1]))
-                    st.actual_xyz = xyz
-                    if xyz is not None:
-                        st.pos_error_mm = round(((xyz[0] - st.x) ** 2 + (xyz[1] - st.y) ** 2
-                                                 + (xyz[2] - st.z) ** 2) ** 0.5, 2)
+                    self._set_angles(msg["ang"])
+            except (TypeError, ValueError):
+                pass
+        elif status == "ready" and isinstance(msg.get("ang"), list) and len(msg["ang"]) == 3:
+            try:                                     # 3.8: углы по сохранённой опоре — пульт проверит их камерой
+                self._set_angles(msg["ang"])
             except (TypeError, ValueError):
                 pass
         if "verify" in msg and status in ("info", "config_ok"):
@@ -857,6 +855,39 @@ class DeltaLink:
         if ok and not self.simulated:
             self.state.x, self.state.y, self.state.z = x, y, z
         return ok
+
+    def supports_adopt(self) -> bool:
+        """3.8+: «adopt» — принять позу, посчитанную пультом, не обнуляя энкодеры драйверов."""
+        import re
+        m = re.match(r"(\d+)\.(\d+)", self.state.firmware or "")
+        return bool(m) and (int(m.group(1)), int(m.group(2))) >= (3, 8)
+
+    def adopt(self, x: float, y: float, z: float, tol_deg: float = 0.6) -> None:
+        """Поза по измерениям (энкодеры/камеры): плата сверит её со своими энкодерами
+        (ADOPT_MISMATCH при расхождении больше tol°) и опору энкодеров не тронет."""
+        self.ready.clear()
+        self.send({"type": "adopt", "x": round(x, 2), "y": round(y, 2), "z": round(z, 2),
+                   "tol": round(float(tol_deg), 2)}, with_id=False)
+
+    def _set_angles(self, ang) -> None:
+        """Углы плеч по энкодерам → факт X/Y/Z (прямая задача, не теряется вдали от подсказки)."""
+        st = self.state
+        st.actual_angles = tuple(float(v) for v in ang)
+        st.enc_t = time.time()
+        from .delta_kinematics import DeltaKinematics
+        kin = getattr(self, "_kin", None) or DeltaKinematics()
+        self._kin = kin
+        xyz = kin.forward_robust(st.actual_angles, [(st.x, st.y, st.z), st.actual_xyz])
+        if xyz is not None:
+            # Плата вычитает поправку карты просадки внутри обратной задачи,
+            # поэтому прямая задача здесь возвращает Z ниже номинального ровно
+            # на эту поправку. Возвращаем её обратно, иначе «факт» расходится
+            # с координатами платы на всю карту.
+            xyz = (xyz[0], xyz[1], xyz[2] + self._sag_at(xyz[0], xyz[1]))
+        st.actual_xyz = xyz
+        if xyz is not None:
+            st.pos_error_mm = round(((xyz[0] - st.x) ** 2 + (xyz[1] - st.y) ** 2
+                                     + (xyz[2] - st.z) ** 2) ** 0.5, 2)
 
     def move(self, x: float, y: float, z: float, wait: bool = False,
              timeout: float = 20.0) -> Optional[int]:
@@ -1214,6 +1245,9 @@ class DeltaLink:
             reply({"status": "position_synced",
                    "x": msg.get("x", 0.0), "y": msg.get("y", 0.0),
                    "z": msg.get("z", 700.0)})
+        elif kind == "adopt":
+            reply({"status": "position_synced", "adopt": True,
+                   "x": msg.get("x", 0.0), "y": msg.get("y", 0.0), "z": msg.get("z", 700.0)})
         elif kind in ("move", "goto", "nudge", "home", "path", "pick"):
             st = self.state
             if kind == "home":

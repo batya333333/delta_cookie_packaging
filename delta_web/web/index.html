@@ -44,13 +44,17 @@
     <!-- ═══ УПРАВЛЕНИЕ ═══ -->
     <section class="screen on" id="s-control">
       <div class="blocker" id="blocker" hidden>
-        <span id="blockerText">Плата не знает, где схват — координатные движения отклоняются. Синхронизируй позицию.</span>
-        <button class="btn" data-act="lift(30)" title="Сырой ход вверх, пока просвет не вырастет на 30 мм — синхронизация не нужна. Когда платформа висит слишком низко и привязка не проходит">▲ Поднять</button>
-        <button class="btn primary" data-act="setposTof()" id="tofPosBanner" title="Высота по реальному просвету и уровню пола — не зависит от прошлых привязок; если платформа ниже рабочей зоны, сначала сама поднимется">Высота по датчику</button>
-        <button class="btn" data-act="camSync()" title="X/Y — по меткам платформы в кадрах камер, высота — по дальномеру. После перезагрузки платы, когда платформа не в центре">Поза по камерам</button>
-        <button class="btn" data-act="adopt()" id="adoptBanner" title="Плата читает углы плеч по энкодерам и объявляет эту точку текущей — ничего не двигается">Принять позу по энкодерам</button>
-        <button class="btn" data-act="setpos()" title="Объявить текущей точкой то, что введено в полях X/Y/Z">SetPos по полям</button>
-        <button class="btn" data-act="levelSetpos()" title="Все три плеча выставлены горизонтально (уровень на плечо) — модель сама посчитает высоту">Плечи горизонтальны → SetPos</button>
+        <span id="blockerText">Плата не знает, где схват — координатные движения отклоняются. Пульт определяет позу сам: энкодеры, метки в камере A, дальномер.</span>
+        <button class="btn primary" data-act="poseAuto()" id="poseAutoBtn" title="Углы плеч по энкодерам, сверка с метками платформы в камере A и с дальномером — ничего не двигается. Пульт делает это сам после запуска, упора, СТОП и включения моторов">Определить позу</button>
+        <span class="blocker-cal" id="poseCal" hidden><button class="btn primary" data-act="poseLift()" title="Сырой ход только вверх, кусками по дальномеру, пока камера A не увидит хотя бы две метки платформы — потом поза определится сама (не выше 20 см)">Поднять и найти</button><button class="btn" data-act="enableMotors(false)" title="Платформа перестанет держаться — придерживай">Отпустить моторы</button><button class="btn" data-act="enableMotors(true)" title="Поставил платформу над коробкой в кадр камеры A — включить, и поза определится сама">Включить моторы</button></span>
+        <button class="btn" data-act="lift(30)" title="Сырой ход вверх, пока просвет не вырастет на 30 мм — синхронизация не нужна. Когда платформа висит слишком низко и метки не видны">▲ Поднять</button>
+        <details class="blocker-manual"><summary>вручную</summary>
+          <button class="btn" data-act="camSync()" title="X/Y — по меткам платформы в кадрах камер, высота — по дальномеру (пол или крышка — выберут метки)">Поза по камерам</button>
+          <button class="btn" data-act="adopt()" id="adoptBanner" title="Плата читает углы плеч по энкодерам и объявляет эту точку текущей — ничего не двигается">Принять позу по энкодерам</button>
+          <button class="btn" data-act="setposTof()" id="tofPosBanner" title="Высота по реальному просвету и уровню пола, X/Y — по камере A или энкодерам; если платформа ниже рабочей зоны, сначала сама поднимется">Высота по датчику</button>
+          <button class="btn" data-act="setpos()" title="Объявить текущей точкой то, что введено в полях X/Y/Z. Плата обнулит энкодеры в этой точке: если платформа не там — собьётся всё. Сначала сверка с дальномером и камерой">SetPos по полям</button>
+          <button class="btn" data-act="levelSetpos()" title="Все три плеча выставлены горизонтально (уровень на плечо) — модель сама посчитает высоту">Плечи горизонтальны → SetPos</button>
+        </details>
       </div>
       <div class="grid g3" style="margin-top:12px">
         <div class="card">
@@ -286,6 +290,7 @@
           <div class="cycle" id="cycle"><div>подлёт</div><div>опускание</div><div>захват</div><div>подъём</div><div>перенос</div><div>сброс</div></div>
           <div class="row"><label class="field">Z подлёта<input class="num" id="zApp" data-in="pickParams"></label><label class="field">Z захвата<input class="num" id="zPick" data-in="pickParams"></label><label class="field">сброс X<input class="num" id="dropX" data-in="pickParams"></label><label class="field">сброс Y<input class="num" id="dropY" data-in="pickParams"></label></div>
           <div class="row"><label class="field">предел XY<input class="num" id="xyLim" data-in="pickParams"></label><label class="field">мин. conf<input class="num" id="minConf" data-in="pickParams"></label><label class="toggle" style="align-self:end"><input type="checkbox" id="fwCycleChk" checked><i></i>цикл на стороне платы</label><label class="toggle" style="align-self:end"><input type="checkbox" id="vacChk"><i></i>вакуум вместо серво</label><label class="toggle" style="align-self:end" title="перед спуском камера на платформе поправит XY"><input type="checkbox" id="alignChk"><i></i>доводка перед спуском</label></div>
+          <div class="hint num" id="zPickInfo"></div>
           <div class="hint" id="pickHint">Z захвата больше Z подлёта (меньше Z = выше). Проверяется до отправки.</div>
           <div class="hint">Полный автоцикл для одного печенья: включи «доводка перед спуском» и нажми <b>захватить</b> в его строке — робот подлетит по верхней камере, довёдет по камере платформы, опустится, возьмёт и отнесёт в точку сброса. Для всех печений подряд — режим <b>Захват</b> выше. Кнопка <b>ехать</b> только ставит платформу над печеньем на Z подлёта.</div>
           <div class="stats"><div><b id="stDet">0</b><small>печенья всего</small></div><div><b id="stCmd">0</b><small>команд отправлено</small></div><div><b id="stCyc">0</b><small>циклов захвата</small></div></div>
@@ -304,6 +309,7 @@
             <div class="tmlegend"><span><i class="sw ck"></i>печенье 60×45</span><span><i class="sw eA"></i>оценка A</span><span><i class="sw eB"></i>оценка B</span><span><i class="sw fA"></i>обзор камер</span><span><i class="sw bot"></i>схват</span></div>
           </div>
           <h2 style="margin-top:6px">Печенье · <span id="detN">0</span></h2>
+          <div class="dtarget" id="detTarget" hidden></div>
           <table class="det"><thead><tr><th>id</th><th>X мм</th><th>Y мм</th><th title="какие камеры видят печенье и насколько их оценки расходятся">камеры</th><th>мм/с</th><th>conf</th><th></th></tr></thead><tbody id="detRows"></tbody></table>
           <div class="hint">Одна строка — одно печенье, даже если его видят обе камеры. Серым — то, что авто-режим не возьмёт; причина под номером: камера не привязана, камеры расходятся, вне предела XY, ниже мин. conf, плечи не достают.</div>
         </div>

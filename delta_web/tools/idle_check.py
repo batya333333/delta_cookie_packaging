@@ -145,6 +145,10 @@ def fake_app(st, tmp: Path, park=(-30.0, 20.0), **link_kw):
     a._idle_last, a._idle_warned, a._idle_blocked, a._idle_running = time.monotonic(), False, "", False
     a._idle_thread, a._idle_spot_cache, a._idle_spot_t, a._idle_err = None, None, 0.0, ""
     a.IDLE_PAUSE = 0.0
+    a.pose_state = {"phase": "unknown", "msg": "", "src": "", "t": 0.0}
+    a._pose_requests = []                            # поза сама (после СТОП и т.п.) — здесь только записываем
+    a._pose_request = lambda reason, delay=1.0: a._pose_requests.append(reason)
+    a._pose_busy = False
     a.toasts, a.logs = [], []
     a.toast = lambda text, kind="": a.toasts.append((kind, text))
     a._log = lambda kind, text: a.logs.append((kind, text))

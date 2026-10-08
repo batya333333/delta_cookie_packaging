@@ -43,6 +43,16 @@ class PickConfig:
     firmware_cycle: bool = True    # True = команда pick, False = шаги из Python
     align_before_pick: bool = False  # доводка по камере на платформе перед спуском
     cycle_timeout_s: float = 60.0  # страховка: цикл не должен висеть вечно
+    # вакуум: эжектор тянет воздух ещё на спуске — к касанию присоска уже сосёт; внизу выдержка,
+    # пока разрежение наберётся (0,4 с хватало клешне, присоске мало)
+    vacuum_early: bool = True
+    grip_dwell_s: float = 0.8
+    # последние grip_slow_mm спуска — медленно (grip_feed мм/с) и с защитой пола grip_floor_mm: на Z захвата дальномер
+    # в углу над крышкой видит ~90 мм, а обычный порог платы 100 — она останавливала захват на касании (2026-10-08).
+    # 80 всё ещё остановит присоску, упёршуюся в голую крышку. None — порог платы не трогать
+    grip_floor_mm: Optional[float] = 80.0
+    grip_slow_mm: float = 30.0
+    grip_feed: float = 15.0
 
     def validate(self, z_min: float, z_max: float) -> Optional[str]:
         """Проверка настроек до отправки на робота. None = всё в порядке."""
@@ -77,6 +87,9 @@ class PickMachine:
     ALIGNING = "aligning"                         # камера платформы двигает робота
     WAIT_DROP_DOWN = "wait_drop_down"             # опускание в точке сброса (drop_z)
     WAIT_DROP_UP = "wait_drop_up"                 # подъём после сброса
+    WAIT_PRELOWER = "wait_prelower"               # спустились до начала медленного участка
+    WAIT_RISE = "wait_rise"                       # подъём на высоту переезда перед ходом вбок
+    WAIT_UNLOWER = "wait_unlower"                 # поднялись над медленным участком — вернуть защиту и подачу
     GRIP_DWELL_S = 0.4                            # как в прошивке: GRIP_DWELL_MS / VACUUM_DWELL_MS
 
     def __init__(self, link: DeltaLink, config: Optional[PickConfig] = None):
@@ -98,6 +111,8 @@ class PickMachine:
         self._lock = threading.RLock()                # tick()/start()/abort() зовут из нескольких потоков
         self._step_cmd_id: Optional[int] = None       # id последнего хода Python-цикла — проверяем его результат
         self.mover = None                             # mover(x, y, z) → id: ход с нарезкой (ставит приложение)
+        self.guard = None                             # guard(low: bool): защита пола и подача на медленном участке (приложение)
+        self.guard_low = False
 
     def is_busy(self) -> bool:
         return self.state != self.IDLE
@@ -145,6 +160,12 @@ class PickMachine:
             self._go(self.WAIT_FIRMWARE)
             return True
 
+        st = self.link.state
+        if st.synced and st.z > self.cfg.z_approach + 2:
+            # платформа ниже высоты переезда (присоска у печенья) — сначала строго вверх, вбок — только наверху
+            self._move(st.x, st.y, self.cfg.z_approach)
+            self._go(self.WAIT_RISE)
+            return True
         self._move(x_mm, y_mm, self.cfg.z_approach)
         self._go(self.WAIT_APPROACH)
         return True
@@ -213,6 +234,11 @@ class PickMachine:
 
         if not self.link.ready.is_set():
             return None
+        # «ready» взводит любой ответ платы, и config_ok на смену защиты пола тоже — цикл решал, что спуск
+        # закончен, и слал следующие ходы в очередь: подъём начинался сразу по касании, без выдержки (2026-10-08).
+        # Шаг закончен, только когда завершился его собственный ход
+        if self._step_cmd_id is not None and self.link.is_pending(self._step_cmd_id):
+            return None
         if self._dwell_until and time.time() < self._dwell_until:
             return None                              # выдержка после захвата/отпускания
         self._dwell_until = 0.0
@@ -236,13 +262,37 @@ class PickMachine:
                 self._align_result = result if result else False
             self.aligner(x, y, done)
         elif self.state == self.WAIT_APPROACH:
+            if cfg.use_vacuum and cfg.vacuum_early:
+                self._grab(True)                     # сосёт уже на спуске
+            z_slow = cfg.z_pick - cfg.grip_slow_mm
+            if self.guard is not None and cfg.grip_floor_mm is not None and z_slow > cfg.z_approach + 1:
+                self._move(x, y, z_slow)             # быстро — до начала медленного участка, защита обычная
+                self._go(self.WAIT_PRELOWER)
+            else:
+                self._move(x, y, cfg.z_pick)
+                self._go(self.WAIT_LOWER)
+        elif self.state == self.WAIT_RISE:
+            self._move(x, y, cfg.z_approach)
+            self._go(self.WAIT_APPROACH)
+        elif self.state == self.WAIT_PRELOWER:
+            self._set_guard(True)                    # медленно и с низкой защитой — последние мм до печенья
             self._move(x, y, cfg.z_pick)
             self._go(self.WAIT_LOWER)
         elif self.state == self.WAIT_LOWER:
-            self._grab(True)
-            self._dwell_until = time.time() + self.GRIP_DWELL_S      # дать захвату сомкнуться / вакууму набраться
+            if not (cfg.use_vacuum and cfg.vacuum_early):
+                self._grab(True)
+            dwell = cfg.grip_dwell_s if cfg.use_vacuum else self.GRIP_DWELL_S
+            self._dwell_until = time.time() + dwell  # дать захвату сомкнуться / вакууму набраться
             self._go(self.WAIT_GRIP)
         elif self.state == self.WAIT_GRIP:
+            if self.guard_low:
+                self._move(x, y, cfg.z_pick - cfg.grip_slow_mm)   # медленно отрываем печенье
+                self._go(self.WAIT_UNLOWER)
+            else:
+                self._move(x, y, cfg.z_approach)
+                self._go(self.WAIT_LIFT)
+        elif self.state == self.WAIT_UNLOWER:
+            self._set_guard(False)
             self._move(x, y, cfg.z_approach)
             self._go(self.WAIT_LIFT)
         elif self.state == self.WAIT_LIFT:
@@ -262,7 +312,17 @@ class PickMachine:
             self._finish()
         return None
 
+    def _set_guard(self, low: bool) -> None:
+        if low == self.guard_low or self.guard is None:
+            return
+        self.guard_low = low
+        try:
+            self.guard(low)
+        except Exception:
+            pass
+
     def _finish(self) -> None:
+        self._set_guard(False)
         cid = self.target_id
         self.state = self.IDLE
         self.target = None
@@ -276,6 +336,7 @@ class PickMachine:
             except Exception: pass
 
     def _fail(self, error: str) -> None:
+        self._set_guard(False)                        # упор/обрыв на медленном участке — защиту вернуть
         cid = self.target_id
         self.state = self.IDLE
         self.target = None
@@ -292,6 +353,7 @@ class PickMachine:
         with self._lock:
             if self.state == self.IDLE:
                 return
+            self._set_guard(False)
             cid = self.target_id
             self.state = self.IDLE
             self.target = None
@@ -338,6 +400,7 @@ class AutoController:
         self._last_sent = 0.0
         self.in_flight_id: Optional[int] = None
         self.last_message: str = ""
+        self.hold = None                             # hold() → True: робот занят операцией — новых ходов не начинать
 
     def reset(self) -> None:
         self.picked_ids.clear()
@@ -389,6 +452,8 @@ class AutoController:
         if self.cfg.mode == "off" or not self.link.connected:
             return None
         if not self.link.state.synced:
+            return None
+        if self.hold is not None and self.hold():
             return None
         if not detections:
             return None

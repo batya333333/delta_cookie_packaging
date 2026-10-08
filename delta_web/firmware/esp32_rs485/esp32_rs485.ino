@@ -14,7 +14,7 @@
  *      лить потоком с компьютерного зрения.
  *   3. ID КОМАНД — "id" возвращается в ответах, хост знает, что именно отработало.
  *   4. status / info — прошивка сообщает позу и свои лимиты.
- *   5. nudge, home, grip, vacuum, raw, test, clear, path, pick.
+ *   5. nudge, home, grip, vacuum, raw, test, clear, path, pick; adopt (3.8) — поза от хоста без обнуления энкодеров.
  *   6. Ответ на неизвестную команду: раньше прошивка молчала, и в GUI это
  *      выглядело как «кнопка не работает».
  *
@@ -54,6 +54,11 @@
  *   иначе плата перезагружается и шлёт "ready" с причиной "wdt".
  *   Диагностика: {"type":"wdt_test"} — нарочно виснет, через 8 с должен
  *   прийти ready.
+ *
+ * 3.8.0-esp32: {"type":"adopt","x":..,"y":..,"z":..[,"tol":0.6]} — принять позу,
+ *   посчитанную хостом по 'ang', БЕЗ обнуления драйверов (setpos остаётся для ручной
+ *   калибровки). При неудачном восстановлении позы на старте драйверы больше не обнуляются:
+ *   опора из NVS сохраняется, в ready — "ref":"kept"/"none" и "ang".
  */
 
 #include <HardwareSerial.h>
@@ -73,7 +78,7 @@
 #define VL53L0X_I2C_ADDR 0x29
 #endif
 
-#define FW_VERSION "3.7.1-esp32"
+#define FW_VERSION "3.8.0-esp32"
 
 // =======================================================
 // ПИНЫ ESP32 И ШИНА RS485
@@ -239,6 +244,8 @@ bool configFromNvs = false;
  * трёх драйверов и сравниваем с тем, что скомандовали (currentMotorPulses).
  * Оба счётчика обнуляются одной командой 0x92 при setpos, поэтому живут
  * в одной системе отсчёта. 16384 / 3200 = 5.12 тика на импульс.
+ * adopt и старт без восстановления позы (3.8) счётчики не трогают: задание
+ * берётся с энкодеров (pulsesFromEnc), опора — прежний zeroOffsetPulses.
  */
 const float ENC_TICKS_PER_PULSE = 16384.0 / 3200.0;
 float posErrWarnPulses = 4.0;          // ≈0.45° вала — дальше считаем ошибкой
@@ -430,6 +437,13 @@ long currentMotorPulses[3] = {0, 0, 0};
  * всегда уходит разность — ровно то, на сколько надо сместиться.
  */
 long zeroOffsetPulses[3] = {0, 0, 0};
+// Опора энкодеров (zeroOffsetPulses) годна: 'ang' по энкодерам — настоящие углы плеч.
+// Ставят setpos, восстановление/сохранение опоры на старте; снимает смена редуктора,
+// направлений или геометрии (как отпечаток позы в NVS). Без неё adopt отказывает.
+bool encRefOk = false;
+// Энкодеры на старте не прочитались: currentMotorPulses ещё не привязано к кадру драйвера,
+// берём его с энкодеров при первом удачном чтении (иначе raw-ход 0xFE прыгнул бы к нулю драйвера).
+bool pulsesNeedEnc = false;
 
 bool positionSynced = false;
 bool isMoving = false;
@@ -443,10 +457,12 @@ bool vacActiveLow = false;                   // реле включается н
  * При старте сверяем счётчики с ожидаемыми и просвет с запомненным: совпало —
  * синхронизация возвращается сама, разошлось (кто-то двигал робота, упала
  * платформа, передёрнули питание драйверов) — остаёмся без синхронизации.
+ * С 3.8 драйверы при этом не обнуляются: опора остаётся, хост принимает позу через adopt.
  */
 bool     poseSaved = false;                  // в памяти есть сохранённая поза
 float    savedX = 0, savedY = 0, savedZ = 0;
 long     savedZeroOff[3] = {0, 0, 0};
+bool     savedOffOk = false;                 // pz_off в памяти есть
 int16_t  savedTof = -1;
 float    savedGeo[5] = {0, 0, 0, 0, 0};      // геометрия и редуктор, с которыми записана поза (3.7)
 bool     savedGeoOk = false;                 // у позы из 3.6 отпечатка нет — не сверяем
@@ -532,6 +548,8 @@ void printDriverDiag();
 bool readEncoders();
 void printVerify(const __FlashStringHelper* statusName);
 float actualArmAngle(uint8_t i);
+void pulsesFromEnc();
+void printTriple(const __FlashStringHelper* key, const float v[3], uint8_t digits);
 void readSerialCommands();
 void processSimpleCommand(char cmd);
 void processJsonCommand(const char* json);
@@ -793,6 +811,7 @@ void setup() {
   loadPose();
   restoredPose = false;
   restoreWhy = "no_saved";
+  bool drvCycled = false;                   // драйверы перезапускались: счётчик 0x31 начался заново
   if (poseSaved) {
     // Поза записана при другой геометрии или редукторе (или прошивкой до 3.7, без отпечатка) —
     // её нуль посчитан по другой IK: не возвращаем, нужен setpos
@@ -834,7 +853,7 @@ void setup() {
         if (d < -8192) d += 16384;
         if (abs(d) > POSE_RAW_TOL) rawOk = false;
       }
-      if (rawOk) { pulsesOk = true; restoreWhy = "enc_abs"; }
+      if (rawOk) { pulsesOk = true; restoreWhy = "enc_abs"; drvCycled = true; }
       else if (restoreWhy == "pulses") restoreWhy = "moved";
     }
 
@@ -853,22 +872,38 @@ void setup() {
       tarPos = curPos;
       positionSynced = true;
       restoredPose = true;
+      encRefOk = true;
       floorRef = floorLevel > 0.0 ? floorLevel : ((tofPresent && tofMm > 0) ? (float)tofMm + savedZ : 0.0);
       if (rawOk) {
         // счётчики драйверов обнулились вместе с их питанием — выставляем их заново
         for (uint8_t a = 1; a <= 3; a++) { sendMksZero(a); delay(8); }
         for (int i = 0; i < 3; i++) { zeroOffsetPulses[i] = angleToSteps(i, ang[i]); currentMotorPulses[i] = 0; }
+        savePose(true);                     // новый ноль — сразу в NVS: иначе следующая загрузка «сохранит» мёртвую опору
         restoreWhy = "enc_abs";
       } else {
         restoreWhy = "pulses";
       }
     }
   }
-  if (!restoredPose) {                      // не вышло — как раньше: ноль там, где стоим
-    for (int i = 0; i < 3; i++) { currentMotorPulses[i] = 0; zeroOffsetPulses[i] = 0; }
-    sendMksZero(1); delay(10);
-    sendMksZero(2); delay(10);
-    sendMksZero(3); delay(10);
+  /*
+   * Не вышло — драйверы НЕ обнуляем (3.8). Пока у драйверов есть питание, энкодеры считают
+   * через упор, стоп, raw и ручной ход, так что их ноль — всё ещё опора из NVS: при совпавшем
+   * отпечатке держим её смещение (pz_off), и 'ang' по энкодерам — настоящие углы плеч. Хост
+   * сверяет их камерами/дальномером и принимает позу командой adopt; синхронизации до этого нет.
+   * Отпечаток не совпал или в памяти пусто — опоры нет ("ref":"none"), но обнулять незачем и тут:
+   * поза неизвестна при любом раскладе (ходы ждут setpos, а он обнулит сам), согласованность
+   * raw-ходов даёт задание, взятое с энкодеров, а 0x92 стёр бы опору, которая снова станет
+   * годной, если геометрию вернут к записанной.
+   */
+  bool bootEncOk = false;
+  if (!restoredPose) {
+    // poseSaved здесь = поза есть и отпечаток совпал; драйверы перезапускались (счётчик ушёл, внутриоборотное
+    // положение совпало) — их 0x31 начался заново, сохранённое смещение к нему не относится
+    encRefOk = poseSaved && savedOffOk && !drvCycled;
+    for (int i = 0; i < 3; i++) { currentMotorPulses[i] = 0; fixOffset[i] = 0; zeroOffsetPulses[i] = encRefOk ? savedZeroOff[i] : 0; }
+    bootEncOk = readEncoders();
+    if (bootEncOk) pulsesFromEnc();         // задание = факт, как после упора
+    else pulsesNeedEnc = true;              // драйверы молчат — привяжем при первом удачном чтении
   }
 
   // Сохранённый ток применяем при каждом включении: драйверы могут
@@ -892,6 +927,14 @@ void setup() {
   Serial.print(F("{\"status\":\"ready\",\"synced\":"));
   Serial.print(restoredPose ? F("true") : F("false"));
   Serial.print(F(",\"restored\":\"")); Serial.print(restoreWhy); Serial.print(F("\""));
+  Serial.print(F(",\"ref\":\"")); Serial.print(encRefOk ? F("kept") : F("none")); Serial.print(F("\""));
+  if (!restoredPose) {
+    Serial.print(F(",\"enc_ok\":")); Serial.print(bootEncOk ? F("true") : F("false"));
+    if (bootEncOk && encRefOk) {            // углы плеч по сохранённой опоре — хост проверит и примет через adopt
+      float a[3] = { actualArmAngle(0), actualArmAngle(1), actualArmAngle(2) };
+      printTriple(F("ang"), a, 2);
+    }
+  }
   if (restoredPose) {
     Serial.print(F(",\"x\":")); Serial.print(curPos.x, 1);
     Serial.print(F(",\"y\":")); Serial.print(curPos.y, 1);
@@ -1183,13 +1226,35 @@ float actualArmAngle(uint8_t i) {
   return absPulses / (stepsPerDegree() * MOTOR_DIR_SIGN[i]) - MOTOR_ZERO_OFFSET_DEG[i];
 }
 
+/*
+ * Задание = факт: currentMotorPulses из последних энкодеров (кадр драйвера, тики/5.12),
+ * они же — база покоя для desync. Нужен везде, где ноль драйверов не трогаем:
+ * после упора, adopt, старт без восстановления позы.
+ */
+void pulsesFromEnc() {
+  for (int i = 0; i < 3; i++) {
+    currentMotorPulses[i] = lroundf((float)lastEnc[i] / ENC_TICKS_PER_PULSE);
+    fixOffset[i] = 0;
+    restEnc[i] = lastEnc[i];
+  }
+  restEncValid = true;
+  pulsesNeedEnc = false;
+}
+
+// ,"key":[a,b,c]
+void printTriple(const __FlashStringHelper* key, const float v[3], uint8_t digits) {
+  Serial.print(F(",\"")); Serial.print(key); Serial.print(F("\":["));
+  Serial.print(v[0], digits); Serial.print(F(","));
+  Serial.print(v[1], digits); Serial.print(F(","));
+  Serial.print(v[2], digits); Serial.print(F("]"));
+}
+
 void printEncFields() {
   Serial.print(F(",\"enc\":[")); Serial.print(lastEnc[0]); Serial.print(F(","));
   Serial.print(lastEnc[1]); Serial.print(F(",")); Serial.print(lastEnc[2]); Serial.print(F("]"));
-  Serial.print(F(",\"err\":[")); Serial.print(lastErrPulses[0], 1); Serial.print(F(","));
-  Serial.print(lastErrPulses[1], 1); Serial.print(F(",")); Serial.print(lastErrPulses[2], 1); Serial.print(F("]"));
-  Serial.print(F(",\"ang\":[")); Serial.print(actualArmAngle(0), 2); Serial.print(F(","));
-  Serial.print(actualArmAngle(1), 2); Serial.print(F(",")); Serial.print(actualArmAngle(2), 2); Serial.print(F("]"));
+  printTriple(F("err"), lastErrPulses, 1);
+  float a[3] = { actualArmAngle(0), actualArmAngle(1), actualArmAngle(2) };
+  printTriple(F("ang"), a, 2);
   Serial.print(F(",\"enc_ok\":")); Serial.print(lastEncValid ? F("true") : F("false"));
 }
 
@@ -1317,6 +1382,7 @@ void serviceEncPoll() {
   if ((int32_t)(now - encPollNextMs) < 0) return;
   encPollNextMs = now + ENC_POLL_MS;
   if (!readEncoders()) { encPollNextMs = now + ENC_POLL_BACKOFF_MS; return; }
+  if (pulsesNeedEnc) pulsesFromEnc();          // драйверы ответили впервые после старта — привязать задание
   if (positionSynced && motorsHeld && !stallActive && restEncValid) {
     // сдвиг относительно положения покоя после последнего хода (не относительно цели:
     // остаточный промах после done — не рассинхрон)
@@ -1422,7 +1488,9 @@ void serviceMotion() {
    * иначе из низкой позиции робот не смог бы выбраться.
    * Два замера подряд — чтобы одиночный выброс датчика не срывал ход.
    */
-  bool floorFalling = floorDescent || (floorAtStart > 0 && tofMm < floorAtStart - 5);
+  // Подъём просвет только растит: «тает» он на подъёме лишь от шума датчика. 2026-10-07 подъём после
+  // захвата с 91 мм сорвал выброс 85 мм — платформа встала на печенье. Подъём не сторожим.
+  bool floorFalling = floorDescent || (!floorAscent && floorAtStart > 0 && tofMm < floorAtStart - 5);
   if (floorMm > 0.0 && tofPresent && tofMm > 0 && (float)tofMm < floorMm && floorFalling) {
     if (++floorHits >= 2) {
       floorHits = 0;
@@ -1596,6 +1664,7 @@ void printInfo() {
   Serial.print(F(",\"tof_off\":")); Serial.print(tofOffMm, 0);
   Serial.print(F(",\"tof_k\":")); Serial.print(tofScale, 4);
   Serial.print(F(",\"stalls\":")); Serial.print(stallCount);
+  Serial.print(F(",\"enc_ref\":")); Serial.print(encRefOk ? F("true") : F("false"));   // можно ли adopt
   Serial.print(F(",\"tof_ok\":")); Serial.print(tofPresent ? F("true") : F("false"));
   Serial.print(F(",\"imu_ok\":")); Serial.print(imuPresent ? F("true") : F("false"));
   Serial.print(F(",\"imu_flip\":")); Serial.print(imuFlip ? F("true") : F("false"));
@@ -1929,7 +1998,7 @@ void loadPose() {
     savedX = prefs.getFloat("pz_x", 0);
     savedY = prefs.getFloat("pz_y", 0);
     savedZ = prefs.getFloat("pz_z", 0);
-    prefs.getBytes("pz_off", savedZeroOff, sizeof(savedZeroOff));
+    savedOffOk = prefs.getBytes("pz_off", savedZeroOff, sizeof(savedZeroOff)) == sizeof(savedZeroOff);
     prefs.getBytes("pz_raw", savedEncRaw, sizeof(savedEncRaw));
     savedTof = prefs.getShort("pz_tof", -1);
     savedGeoOk = prefs.getBytes("pz_geo", savedGeo, sizeof(savedGeo)) == sizeof(savedGeo);
@@ -2321,6 +2390,12 @@ bool startCartesianMove(float x, float y, float z, int16_t id) {
 }
 
 void rawMoveMixed(long s1, long s2, long s3) {
+  // абсолютный ход от задания: если оно ещё не привязано к кадру драйвера — сначала факт;
+  // энкодеры не читаются — кадр неизвестен, абсолютный ход увёл бы плечи к нулю драйвера: только относительный
+  if (pulsesNeedEnc) {
+    if (readEncoders()) pulsesFromEnc();
+    else { rawMoveRelative(s1, s2, s3); return; }
+  }
   currentMotorPulses[0] += (s1 * MOTOR_DIR_SIGN[0]);
   currentMotorPulses[1] += (s2 * MOTOR_DIR_SIGN[1]);
   currentMotorPulses[2] += (s3 * MOTOR_DIR_SIGN[2]);
@@ -2466,10 +2541,7 @@ void serviceStall() {
   if ((int32_t)(millis() - stallRetractUntilMs) < 0) return;
   stallActive = false;
   readEncoders();
-  if (lastEncValid) {
-    for (int i = 0; i < 3; i++) { currentMotorPulses[i] = lroundf((float)lastEnc[i] / ENC_TICKS_PER_PULSE); restEnc[i] = lastEnc[i]; }
-    restEncValid = true;
-  }
+  if (lastEncValid) pulsesFromEnc();       // fixOffset уже 0 (triggerStall), лишнее обнуление безвредно
   Serial.print(F("{\"event\":\"stall_done\",\"count\":")); Serial.print(stallCount);
   printEncFields();
   Serial.println(F(",\"synced\":false}"));
@@ -2736,6 +2808,7 @@ void processJsonCommand(const char* json) {
     if (doc["reset"] | false) {
       resetConfig();
       positionSynced = false;
+      encRefOk = false;                            // редуктор/направления/геометрия могли смениться
       queueClear();
       printLimits(F("limits_reset"));
       return;
@@ -2767,10 +2840,11 @@ void processJsonCommand(const char* json) {
 
     if (!doc["gear"].isNull()) {
       float g = doc["gear"].as<float>();
-      if (g >= 0.1 && g <= 200.0 && g != gearRatio) { gearRatio = g; changed = true; }
+      if (g >= 0.1 && g <= 200.0 && g != gearRatio) { gearRatio = g; changed = true; encRefOk = false; }
     }
-    if (applyGeometry(doc)) changed = true;
-    if (!doc["dir"].isNull() && applyDirArray(doc["dir"])) changed = true;
+    // отпечаток опоры (как pz_geo) сменился — 'ang' по старому смещению недостоверен, adopt — только после setpos
+    if (applyGeometry(doc)) { changed = true; encRefOk = false; }
+    if (!doc["dir"].isNull() && applyDirArray(doc["dir"])) { changed = true; encRefOk = false; }
     if (changed) { positionSynced = false; queueClear(); }
     if (doc["save"] | false) saveConfig();
     printLimits(F("limits_ok"));
@@ -3179,14 +3253,15 @@ void processJsonCommand(const char* json) {
     if (!doc["gear"].isNull()) {
       float g = doc["gear"].as<float>();
       if (g >= 0.1 && g <= 200.0) {
+        if (g != gearRatio) encRefOk = false;   // опора энкодеров посчитана при другом масштабе
         gearRatio = g;
         positionSynced = false;      // масштаб изменился — старый отсчёт недействителен
         queueClear();
       }
     }
     // геометрия IK изменилась — старый отсчёт недействителен, как при смене редуктора
-    if (applyGeometry(doc)) { positionSynced = false; queueClear(); }
-    if (!doc["dir"].isNull() && applyDirArray(doc["dir"])) { positionSynced = false; queueClear(); }
+    if (applyGeometry(doc)) { positionSynced = false; queueClear(); encRefOk = false; }
+    if (!doc["dir"].isNull() && applyDirArray(doc["dir"])) { positionSynced = false; queueClear(); encRefOk = false; }
     if (!doc["verify"].isNull()) verifyAfterMove = doc["verify"].as<bool>();
     if (!doc["autofix"].isNull()) autoFix = doc["autofix"].as<bool>();
     if (!doc["feed"].isNull()) {
@@ -3266,6 +3341,8 @@ void processJsonCommand(const char* json) {
     return;
   }
 
+  // setpos — ручная калибровка: обнуляет счётчики драйверов (0x92) и задаёт НОВУЮ опору энкодеров.
+  // Повторная синхронизация с хоста (поза по 'ang' + камеры/дальномер) — команда adopt ниже: опору не трогает.
   if (!strcmp(type, "setpos") || !strcmp(type, "zero")) {
     float x = doc["x"] | curPos.x;
     float y = doc["y"] | curPos.y;
@@ -3297,6 +3374,8 @@ void processJsonCommand(const char* json) {
     positionSynced = true;
     for (int i = 0; i < 3; i++) restEnc[i] = 0;     // счётчики только что обнулены — покой = ноль
     restEncValid = true;
+    encRefOk = true;               // новая опора: ноль драйверов = эта поза
+    pulsesNeedEnc = false;         // задание 0 = ноль драйверов, привязано
     isMoving = false;
     settling = false;
     fixing = false;
@@ -3307,6 +3386,83 @@ void processJsonCommand(const char* json) {
     Serial.print(F("{\"status\":\"position_synced\",\"x\":")); Serial.print(x, 1);
     Serial.print(F(",\"y\":")); Serial.print(y, 1);
     Serial.print(F(",\"z\":")); Serial.print(z, 1);
+    Serial.println(F("}"));
+    return;
+  }
+
+  /*
+   * ADOPT (3.8): принять позу, посчитанную хостом (прямая кинематика по 'ang', проверена
+   * камерами/дальномером), БЕЗ 0x92 — счётчики драйверов и zeroOffsetPulses не трогаем.
+   * Поза проверяется по факту: углы IK позы и углы по энкодерам расходятся не больше tol.
+   * {"type":"adopt","x":..,"y":..,"z":..,"tol":0.6}  tol — ° плеча, 0.05…3.0
+   * Отказы: BUSY (ход/очередь/успокоение), BUSY_STALL (отвод — отсечён общим условием выше),
+   * BAD_ARG (нет x/y/z), NO_REF (опоры нет — нужен setpos), ошибки зоны как у setpos,
+   * ENC_READ, ADOPT_MISMATCH. При отказе не меняется ничего.
+   */
+  if (!strcmp(type, "adopt")) {
+    if (isMoving || settling || qCount > 0 || waiting) { emitError("BUSY", id); return; }
+    if (doc["x"].isNull() || doc["y"].isNull() || doc["z"].isNull()) { emitError("BAD_ARG", id); return; }
+    // без опоры 'ang' отсчитан от случайного нуля, и поза «по энкодерам» совпала бы сама с собой
+    if (!encRefOk) { emitError("NO_REF", id); return; }
+    float x = doc["x"].as<float>(), y = doc["y"].as<float>(), z = doc["z"].as<float>();
+    float tol = doc["tol"] | 0.6f;
+    if (!(tol >= 0.05f)) tol = 0.05f;              // и NaN
+    if (tol > 3.0f) tol = 3.0f;
+
+    float want[3], ang[3], errDeg[3];
+    if (!calculateAngles(x, y, z, want, true)) return;   // те же XY/Z/ANGLE_OUT_OF_RANGE, что у setpos
+
+    if (!readEncoders()) {                         // тот же 0x31, что у сторожа упора и verify
+      Serial.print(F("{\"error\":\"ENC_READ\""));
+      if (id >= 0) { Serial.print(F(",\"id\":")); Serial.print(id); }
+      Serial.print(F(",\"drv\":["));                // 1 = драйвер ответил
+      Serial.print((drvSeen[1] & 16) ? 1 : 0); Serial.print(F(","));
+      Serial.print((drvSeen[2] & 16) ? 1 : 0); Serial.print(F(","));
+      Serial.print((drvSeen[3] & 16) ? 1 : 0);
+      Serial.println(F("]}"));
+      return;
+    }
+    bool match = true;
+    for (int i = 0; i < 3; i++) {
+      ang[i] = actualArmAngle(i);                  // та же формула и смещение, что в 'ang' verify/stall_done
+      errDeg[i] = want[i] - ang[i];
+      if (!(fabsf(errDeg[i]) <= tol)) match = false;
+    }
+    if (!match) {
+      Serial.print(F("{\"error\":\"ADOPT_MISMATCH\""));
+      if (id >= 0) { Serial.print(F(",\"id\":")); Serial.print(id); }
+      printTriple(F("want"), want, 2);
+      printTriple(F("ang"), ang, 2);
+      Serial.print(F(",\"tol\":")); Serial.print(tol, 2);
+      Serial.println(F("}"));
+      return;
+    }
+
+    // Принимаем: опора прежняя, задание = факт (как после упора), промах заново от нового задания —
+    // иначе fix подогнал бы по промаху относительно старой цели.
+    pulsesFromEnc();
+    for (int i = 0; i < 3; i++) lastErrPulses[i] = lastEnc[i] / ENC_TICKS_PER_PULSE - (float)currentMotorPulses[i];
+    queueClear();
+    curPos.x = x; curPos.y = y; curPos.z = z;
+    tarPos = curPos;
+    queueTail = curPos;
+    positionSynced = true;
+    floorRef = floorLevel > 0.0 ? floorLevel : ((tofPresent && tofMm > 0) ? (float)tofMm + z : 0.0);
+    tofMismatch = 0;
+    fixing = false;
+    fixPass = 0;
+    pendingMotors = 0;
+    encEmittedValid = false;       // пульту — свежие enc/err по новому заданию
+    savePose(true);
+
+    Serial.print(F("{\"status\":\"position_synced\""));
+    if (id >= 0) { Serial.print(F(",\"id\":")); Serial.print(id); }
+    Serial.print(F(",\"x\":")); Serial.print(x, 1);
+    Serial.print(F(",\"y\":")); Serial.print(y, 1);
+    Serial.print(F(",\"z\":")); Serial.print(z, 1);
+    Serial.print(F(",\"adopt\":true"));
+    printTriple(F("ang"), ang, 2);
+    printTriple(F("err_deg"), errDeg, 3);
     Serial.println(F("}"));
     return;
   }
