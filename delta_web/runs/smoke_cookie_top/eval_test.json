@@ -1,0 +1,66 @@
+{
+ "split": "test",
+ "conf": 0.25,
+ "results": [
+  {
+   "weights": "runs/smoke_cookie_top/weights/best.pt",
+   "images": 9,
+   "gt": 35,
+   "tp": 35,
+   "fp": 154,
+   "fn": 0,
+   "recall@0.5": 1.0,
+   "precision": 0.1852,
+   "AP50": 0.9794,
+   "centre_err_px": {
+    "mean": 8.91,
+    "median": 7.24,
+    "p90": 19.13
+   },
+   "empty": {
+    "images": 9,
+    "fp": 165,
+    "images_with_fp": 9,
+    "max_conf": 0.851
+   },
+   "per_layout": {
+    "L12": {
+     "gt": 35,
+     "tp": 35,
+     "fp": 154,
+     "recall": 1.0
+    }
+   }
+  },
+  {
+   "weights": "/Users/max/Desktop/cloude/делта-робот/delta_web/backend/computer_vision/models/medium/best.pt",
+   "images": 9,
+   "gt": 35,
+   "tp": 9,
+   "fp": 167,
+   "fn": 26,
+   "recall@0.5": 0.2571,
+   "precision": 0.0511,
+   "AP50": 0.1319,
+   "centre_err_px": {
+    "mean": 2.68,
+    "median": 1.55,
+    "p90": 6.73
+   },
+   "empty": {
+    "images": 9,
+    "fp": 198,
+    "images_with_fp": 9,
+    "max_conf": 0.898
+   },
+   "per_layout": {
+    "L12": {
+     "gt": 35,
+     "tp": 9,
+     "fp": 167,
+     "recall": 0.257
+    }
+   }
+  }
+ ]
+}
