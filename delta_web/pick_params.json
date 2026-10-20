@@ -28,5 +28,5 @@
   "v_px_per_mm": null,
   "z_floor": null
  },
- "clean_speed": "fast"
+ "clean_speed": "max"
 }
