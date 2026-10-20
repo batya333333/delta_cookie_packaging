@@ -1,0 +1,120 @@
+{
+ "L01": [
+  {
+   "cx": 958,
+   "cy": 398,
+   "kind": "whole"
+  },
+  {
+   "cx": 711,
+   "cy": 482,
+   "kind": "whole"
+  },
+  {
+   "cx": 940,
+   "cy": 622,
+   "kind": "whole"
+  },
+  {
+   "cx": 1192,
+   "cy": 642,
+   "kind": "whole"
+  }
+ ],
+ "L02": [
+  {
+   "cx": 871,
+   "cy": 347,
+   "kind": "whole"
+  },
+  {
+   "cx": 1104,
+   "cy": 404,
+   "kind": "whole"
+  },
+  {
+   "cx": 829,
+   "cy": 611,
+   "kind": "whole"
+  },
+  {
+   "cx": 860,
+   "cy": 722,
+   "kind": "whole"
+  }
+ ],
+ "L03": [
+  {
+   "cx": 768,
+   "cy": 461,
+   "kind": "whole"
+  },
+  {
+   "cx": 788,
+   "cy": 556,
+   "kind": "whole"
+  },
+  {
+   "cx": 936,
+   "cy": 412,
+   "kind": "whole"
+  },
+  {
+   "cx": 1100,
+   "cy": 403,
+   "kind": "whole"
+  },
+  {
+   "cx": 1052,
+   "cy": 572,
+   "kind": "whole"
+  },
+  {
+   "cx": 1223,
+   "cy": 594,
+   "kind": "whole"
+  },
+  {
+   "cx": 1013,
+   "cy": 760,
+   "kind": "whole"
+  }
+ ],
+ "L04": [
+  {
+   "cx": 905,
+   "cy": 386,
+   "kind": "whole"
+  },
+  {
+   "cx": 797,
+   "cy": 481,
+   "kind": "whole"
+  },
+  {
+   "cx": 1192,
+   "cy": 456,
+   "kind": "whole"
+  },
+  {
+   "cx": 964,
+   "cy": 569,
+   "kind": "whole"
+  },
+  {
+   "cx": 1180,
+   "cy": 635,
+   "kind": "whole"
+  },
+  {
+   "cx": 784,
+   "cy": 707,
+   "kind": "whole"
+  },
+  {
+   "cx": 1013,
+   "cy": 760,
+   "kind": "whole"
+  }
+ ]
+}
