@@ -1,0 +1,7 @@
+# собрано tools/ds_merge.py: cookie_top, cookie_hand
+path: /Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_all
+train: images/train
+val: images/val
+test: images/test
+names:
+  0: cookie

@@ -1,6 +1,13 @@
+# системное и IDE
+.DS_Store
+.idea/
+.claude/
+# python
 venv/
+.env
 __pycache__/
 *.pyc
 *.pyo
-.env
-.DS_Store
+delta_web/tools/__pycache__/
+# кэш разметки YOLO: пересобирается сам при обучении, пути в нём — с этого компьютера
+*.cache
