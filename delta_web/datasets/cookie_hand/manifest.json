@@ -1,0 +1,1094 @@
+{
+ "cam": "B",
+ "roi": false,
+ "margin": null,
+ "window": null,
+ "split": {
+  "L01": "train",
+  "L02": "train",
+  "L03": "train",
+  "L04": "test",
+  "L05": "train",
+  "L06": "val",
+  "L07": "train",
+  "L08": "train",
+  "L09": "train",
+  "L10": "val",
+  "L11": "train",
+  "L12": "test"
+ },
+ "negatives": "L99",
+ "neg_split": "train",
+ "counts": {
+  "train": {
+   "images": 81,
+   "boxes": 132,
+   "negatives": 9
+  },
+  "test": {
+   "images": 18,
+   "boxes": 62,
+   "negatives": 0
+  },
+  "val": {
+   "images": 18,
+   "boxes": 39,
+   "negatives": 0
+  }
+ },
+ "frames": [
+  {
+   "layout": "L01",
+   "pose": 0,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L01_B_0.jpg",
+   "boxes": 1,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L01",
+   "pose": 1,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L01_B_1.jpg",
+   "boxes": 3,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L01",
+   "pose": 2,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L01_B_2.jpg",
+   "boxes": 2,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L01",
+   "pose": 3,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L01_B_3.jpg",
+   "boxes": 1,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L01",
+   "pose": 4,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L01_B_4.jpg",
+   "boxes": 1,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L01",
+   "pose": 5,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L01_B_5.jpg",
+   "boxes": 1,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L01",
+   "pose": 6,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L01_B_6.jpg",
+   "boxes": 3,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L01",
+   "pose": 7,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L01_B_7.jpg",
+   "boxes": 3,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L01",
+   "pose": 8,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L01_B_8.jpg",
+   "boxes": 1,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L02",
+   "pose": 0,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L02_B_0.jpg",
+   "boxes": 0,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L02",
+   "pose": 1,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L02_B_1.jpg",
+   "boxes": 3,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L02",
+   "pose": 2,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L02_B_2.jpg",
+   "boxes": 3,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L02",
+   "pose": 3,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L02_B_3.jpg",
+   "boxes": 0,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L02",
+   "pose": 4,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L02_B_4.jpg",
+   "boxes": 0,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L02",
+   "pose": 5,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L02_B_5.jpg",
+   "boxes": 1,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L02",
+   "pose": 6,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L02_B_6.jpg",
+   "boxes": 3,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L02",
+   "pose": 7,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L02_B_7.jpg",
+   "boxes": 3,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L02",
+   "pose": 8,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L02_B_8.jpg",
+   "boxes": 0,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L03",
+   "pose": 0,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L03_B_0.jpg",
+   "boxes": 1,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L03",
+   "pose": 1,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L03_B_1.jpg",
+   "boxes": 5,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L03",
+   "pose": 2,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L03_B_2.jpg",
+   "boxes": 4,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L03",
+   "pose": 3,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L03_B_3.jpg",
+   "boxes": 2,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L03",
+   "pose": 4,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L03_B_4.jpg",
+   "boxes": 1,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L03",
+   "pose": 5,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L03_B_5.jpg",
+   "boxes": 4,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L03",
+   "pose": 6,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L03_B_6.jpg",
+   "boxes": 5,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L03",
+   "pose": 7,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L03_B_7.jpg",
+   "boxes": 5,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L03",
+   "pose": 8,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L03_B_8.jpg",
+   "boxes": 1,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L04",
+   "pose": 0,
+   "split": "test",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/test/L04_B_0.jpg",
+   "boxes": 2,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L04",
+   "pose": 1,
+   "split": "test",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/test/L04_B_1.jpg",
+   "boxes": 5,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L04",
+   "pose": 2,
+   "split": "test",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/test/L04_B_2.jpg",
+   "boxes": 5,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L04",
+   "pose": 3,
+   "split": "test",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/test/L04_B_3.jpg",
+   "boxes": 3,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L04",
+   "pose": 4,
+   "split": "test",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/test/L04_B_4.jpg",
+   "boxes": 1,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L04",
+   "pose": 5,
+   "split": "test",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/test/L04_B_5.jpg",
+   "boxes": 3,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L04",
+   "pose": 6,
+   "split": "test",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/test/L04_B_6.jpg",
+   "boxes": 5,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L04",
+   "pose": 7,
+   "split": "test",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/test/L04_B_7.jpg",
+   "boxes": 6,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L04",
+   "pose": 8,
+   "split": "test",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/test/L04_B_8.jpg",
+   "boxes": 2,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L05",
+   "pose": 0,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L05_B_0.jpg",
+   "boxes": 1,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L05",
+   "pose": 1,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L05_B_1.jpg",
+   "boxes": 2,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L05",
+   "pose": 2,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L05_B_2.jpg",
+   "boxes": 2,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L05",
+   "pose": 3,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L05_B_3.jpg",
+   "boxes": 1,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L05",
+   "pose": 4,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L05_B_4.jpg",
+   "boxes": 0,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L05",
+   "pose": 5,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L05_B_5.jpg",
+   "boxes": 1,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L05",
+   "pose": 6,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L05_B_6.jpg",
+   "boxes": 2,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L05",
+   "pose": 7,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L05_B_7.jpg",
+   "boxes": 2,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L05",
+   "pose": 8,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L05_B_8.jpg",
+   "boxes": 1,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L06",
+   "pose": 0,
+   "split": "val",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/val/L06_B_0.jpg",
+   "boxes": 0,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L06",
+   "pose": 1,
+   "split": "val",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/val/L06_B_1.jpg",
+   "boxes": 2,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L06",
+   "pose": 2,
+   "split": "val",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/val/L06_B_2.jpg",
+   "boxes": 2,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L06",
+   "pose": 3,
+   "split": "val",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/val/L06_B_3.jpg",
+   "boxes": 0,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L06",
+   "pose": 4,
+   "split": "val",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/val/L06_B_4.jpg",
+   "boxes": 0,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L06",
+   "pose": 5,
+   "split": "val",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/val/L06_B_5.jpg",
+   "boxes": 1,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L06",
+   "pose": 6,
+   "split": "val",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/val/L06_B_6.jpg",
+   "boxes": 2,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L06",
+   "pose": 7,
+   "split": "val",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/val/L06_B_7.jpg",
+   "boxes": 2,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L06",
+   "pose": 8,
+   "split": "val",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/val/L06_B_8.jpg",
+   "boxes": 0,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L07",
+   "pose": 0,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L07_B_0.jpg",
+   "boxes": 1,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L07",
+   "pose": 1,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L07_B_1.jpg",
+   "boxes": 2,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L07",
+   "pose": 2,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L07_B_2.jpg",
+   "boxes": 1,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L07",
+   "pose": 3,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L07_B_3.jpg",
+   "boxes": 1,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L07",
+   "pose": 4,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L07_B_4.jpg",
+   "boxes": 1,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L07",
+   "pose": 5,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L07_B_5.jpg",
+   "boxes": 1,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L07",
+   "pose": 6,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L07_B_6.jpg",
+   "boxes": 2,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L07",
+   "pose": 7,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L07_B_7.jpg",
+   "boxes": 2,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L07",
+   "pose": 8,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L07_B_8.jpg",
+   "boxes": 1,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L08",
+   "pose": 0,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L08_B_0.jpg",
+   "boxes": 0,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L08",
+   "pose": 1,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L08_B_1.jpg",
+   "boxes": 2,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L08",
+   "pose": 2,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L08_B_2.jpg",
+   "boxes": 1,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L08",
+   "pose": 3,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L08_B_3.jpg",
+   "boxes": 0,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L08",
+   "pose": 4,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L08_B_4.jpg",
+   "boxes": 0,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L08",
+   "pose": 5,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L08_B_5.jpg",
+   "boxes": 1,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L08",
+   "pose": 6,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L08_B_6.jpg",
+   "boxes": 2,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L08",
+   "pose": 7,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L08_B_7.jpg",
+   "boxes": 2,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L08",
+   "pose": 8,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L08_B_8.jpg",
+   "boxes": 0,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L09",
+   "pose": 0,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L09_B_0.jpg",
+   "boxes": 0,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L09",
+   "pose": 1,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L09_B_1.jpg",
+   "boxes": 5,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L09",
+   "pose": 2,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L09_B_2.jpg",
+   "boxes": 4,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L09",
+   "pose": 3,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L09_B_3.jpg",
+   "boxes": 1,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L09",
+   "pose": 4,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L09_B_4.jpg",
+   "boxes": 1,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L09",
+   "pose": 5,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L09_B_5.jpg",
+   "boxes": 3,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L09",
+   "pose": 6,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L09_B_6.jpg",
+   "boxes": 5,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L09",
+   "pose": 7,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L09_B_7.jpg",
+   "boxes": 4,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L09",
+   "pose": 8,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L09_B_8.jpg",
+   "boxes": 0,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L10",
+   "pose": 0,
+   "split": "val",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/val/L10_B_0.jpg",
+   "boxes": 1,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L10",
+   "pose": 1,
+   "split": "val",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/val/L10_B_1.jpg",
+   "boxes": 6,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L10",
+   "pose": 2,
+   "split": "val",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/val/L10_B_2.jpg",
+   "boxes": 5,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L10",
+   "pose": 3,
+   "split": "val",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/val/L10_B_3.jpg",
+   "boxes": 2,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L10",
+   "pose": 4,
+   "split": "val",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/val/L10_B_4.jpg",
+   "boxes": 2,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L10",
+   "pose": 5,
+   "split": "val",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/val/L10_B_5.jpg",
+   "boxes": 3,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L10",
+   "pose": 6,
+   "split": "val",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/val/L10_B_6.jpg",
+   "boxes": 5,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L10",
+   "pose": 7,
+   "split": "val",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/val/L10_B_7.jpg",
+   "boxes": 5,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L10",
+   "pose": 8,
+   "split": "val",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/val/L10_B_8.jpg",
+   "boxes": 1,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L11",
+   "pose": 0,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L11_B_0.jpg",
+   "boxes": 0,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L11",
+   "pose": 1,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L11_B_1.jpg",
+   "boxes": 5,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L11",
+   "pose": 2,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L11_B_2.jpg",
+   "boxes": 3,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L11",
+   "pose": 3,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L11_B_3.jpg",
+   "boxes": 1,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L11",
+   "pose": 4,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L11_B_4.jpg",
+   "boxes": 0,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L11",
+   "pose": 5,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L11_B_5.jpg",
+   "boxes": 3,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L11",
+   "pose": 6,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L11_B_6.jpg",
+   "boxes": 4,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L11",
+   "pose": 7,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L11_B_7.jpg",
+   "boxes": 4,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L11",
+   "pose": 8,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L11_B_8.jpg",
+   "boxes": 0,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L12",
+   "pose": 0,
+   "split": "test",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/test/L12_B_0.jpg",
+   "boxes": 1,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L12",
+   "pose": 1,
+   "split": "test",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/test/L12_B_1.jpg",
+   "boxes": 5,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L12",
+   "pose": 2,
+   "split": "test",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/test/L12_B_2.jpg",
+   "boxes": 5,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L12",
+   "pose": 3,
+   "split": "test",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/test/L12_B_3.jpg",
+   "boxes": 3,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L12",
+   "pose": 4,
+   "split": "test",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/test/L12_B_4.jpg",
+   "boxes": 2,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L12",
+   "pose": 5,
+   "split": "test",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/test/L12_B_5.jpg",
+   "boxes": 3,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L12",
+   "pose": 6,
+   "split": "test",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/test/L12_B_6.jpg",
+   "boxes": 5,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L12",
+   "pose": 7,
+   "split": "test",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/test/L12_B_7.jpg",
+   "boxes": 5,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L12",
+   "pose": 8,
+   "split": "test",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/test/L12_B_8.jpg",
+   "boxes": 1,
+   "negative": false,
+   "crop": null
+  },
+  {
+   "layout": "L99",
+   "pose": 0,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L99_B_0.jpg",
+   "boxes": 0,
+   "negative": true,
+   "crop": null
+  },
+  {
+   "layout": "L99",
+   "pose": 1,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L99_B_1.jpg",
+   "boxes": 0,
+   "negative": true,
+   "crop": null
+  },
+  {
+   "layout": "L99",
+   "pose": 2,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L99_B_2.jpg",
+   "boxes": 0,
+   "negative": true,
+   "crop": null
+  },
+  {
+   "layout": "L99",
+   "pose": 3,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L99_B_3.jpg",
+   "boxes": 0,
+   "negative": true,
+   "crop": null
+  },
+  {
+   "layout": "L99",
+   "pose": 4,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L99_B_4.jpg",
+   "boxes": 0,
+   "negative": true,
+   "crop": null
+  },
+  {
+   "layout": "L99",
+   "pose": 5,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L99_B_5.jpg",
+   "boxes": 0,
+   "negative": true,
+   "crop": null
+  },
+  {
+   "layout": "L99",
+   "pose": 6,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L99_B_6.jpg",
+   "boxes": 0,
+   "negative": true,
+   "crop": null
+  },
+  {
+   "layout": "L99",
+   "pose": 7,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L99_B_7.jpg",
+   "boxes": 0,
+   "negative": true,
+   "crop": null
+  },
+  {
+   "layout": "L99",
+   "pose": 8,
+   "split": "train",
+   "image": "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand/images/train/L99_B_8.jpg",
+   "boxes": 0,
+   "negative": true,
+   "crop": null
+  }
+ ]
+}

@@ -1,0 +1,616 @@
+<title>RoboCookie Control</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap">
+<style>
+/* ───────── tokens: dark-first (пульт стоит в цехе, экран тёмный) ───────── */
+:root{
+  --ground:#0f1417; --surface:#161c21; --raised:#1d252c; --sunk:#0b0f12;
+  --line:#2a343d; --line-strong:#3a4650;
+  --text:#e4e9ec; --muted:#8a98a4; --faint:#5b6873;
+  --accent:#4cc2d1; --accent-ink:#0b1a1d; --accent-soft:rgba(76,194,209,.14);
+  --ok:#46c37b; --ok-soft:rgba(70,195,123,.14);
+  --warn:#e9a63a; --warn-soft:rgba(233,166,58,.16);
+  --crit:#e5534b; --crit-soft:rgba(229,83,75,.16);
+  --shadow:0 10px 30px rgba(0,0,0,.35);
+  --r:8px; --r-sm:5px;
+  color-scheme:dark;
+}
+@media (prefers-color-scheme: light){
+  :root:not([data-theme="dark"]){
+    --ground:#eef1f3; --surface:#ffffff; --raised:#f4f6f8; --sunk:#e3e8ec;
+    --line:#d3dae0; --line-strong:#b9c3cb;
+    --text:#1a2229; --muted:#5b6b78; --faint:#8a98a4;
+    --accent:#148a9c; --accent-ink:#ffffff; --accent-soft:rgba(20,138,156,.12);
+    --ok:#1f8f4e; --ok-soft:rgba(31,143,78,.12);
+    --warn:#b5741a; --warn-soft:rgba(181,116,26,.14);
+    --crit:#c23b34; --crit-soft:rgba(194,59,52,.12);
+    --shadow:0 8px 24px rgba(20,30,40,.12);
+    color-scheme:light;
+  }
+}
+:root[data-theme="light"]{
+  --ground:#eef1f3; --surface:#ffffff; --raised:#f4f6f8; --sunk:#e3e8ec;
+  --line:#d3dae0; --line-strong:#b9c3cb;
+  --text:#1a2229; --muted:#5b6b78; --faint:#8a98a4;
+  --accent:#148a9c; --accent-ink:#ffffff; --accent-soft:rgba(20,138,156,.12);
+  --ok:#1f8f4e; --ok-soft:rgba(31,143,78,.12);
+  --warn:#b5741a; --warn-soft:rgba(181,116,26,.14);
+  --crit:#c23b34; --crit-soft:rgba(194,59,52,.12);
+  --shadow:0 8px 24px rgba(20,30,40,.12);
+  color-scheme:light;
+}
+:root[data-theme="dark"]{
+  --ground:#0f1417; --surface:#161c21; --raised:#1d252c; --sunk:#0b0f12;
+  --line:#2a343d; --line-strong:#3a4650;
+  --text:#e4e9ec; --muted:#8a98a4; --faint:#5b6873;
+  --accent:#4cc2d1; --accent-ink:#0b1a1d; --accent-soft:rgba(76,194,209,.14);
+  --ok:#46c37b; --ok-soft:rgba(70,195,123,.14);
+  --warn:#e9a63a; --warn-soft:rgba(233,166,58,.16);
+  --crit:#e5534b; --crit-soft:rgba(229,83,75,.16);
+  --shadow:0 10px 30px rgba(0,0,0,.35);
+  color-scheme:dark;
+}
+
+*{box-sizing:border-box}
+body{margin:0;background:var(--ground);color:var(--text);font:14px/1.45 "IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif}
+.mono,.num{font-family:"IBM Plex Mono",ui-monospace,SFMono-Regular,Menlo,monospace;font-variant-numeric:tabular-nums}
+button{font:inherit;color:inherit}
+input,select{font:inherit}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+@media (prefers-reduced-motion: reduce){*{transition:none!important;animation:none!important}}
+
+/* ───────── каркас ───────── */
+.app{display:grid;grid-template-columns:208px 1fr;grid-template-rows:56px 1fr;min-height:100vh}
+.rail{grid-row:1/3;background:var(--surface);border-right:1px solid var(--line);display:flex;flex-direction:column;padding:14px 12px;gap:6px}
+.brand{display:flex;align-items:center;gap:10px;padding:6px 8px 16px}
+.brand .mark{width:30px;height:30px;border-radius:7px;background:var(--accent);color:var(--accent-ink);display:grid;place-items:center;font-weight:700;font-family:"IBM Plex Mono",monospace}
+.brand b{display:block;font-size:15px;letter-spacing:.01em}
+.brand small{display:block;color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.08em}
+.nav{display:flex;flex-direction:column;gap:2px}
+.nav button{display:flex;align-items:center;gap:10px;width:100%;text-align:left;background:none;border:0;border-radius:var(--r-sm);padding:9px 10px;color:var(--muted);cursor:pointer}
+.nav button:hover{background:var(--raised);color:var(--text)}
+.nav button[aria-current="page"]{background:var(--accent-soft);color:var(--text);font-weight:600}
+.nav .k{margin-left:auto;font-size:11px;color:var(--faint);font-family:"IBM Plex Mono",monospace}
+.nav .badge{margin-left:auto;background:var(--crit);color:#fff;border-radius:999px;font-size:11px;padding:1px 7px;font-family:"IBM Plex Mono",monospace}
+.rail .spacer{flex:1}
+.conn{border:1px solid var(--line);border-radius:var(--r);padding:10px;background:var(--raised);display:grid;gap:8px}
+.conn .port{font-family:"IBM Plex Mono",monospace;font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.conn .port b{color:var(--text)}
+
+.topbar{display:flex;align-items:center;gap:10px;padding:0 20px;border-bottom:1px solid var(--line);background:var(--surface)}
+.pill{display:inline-flex;align-items:center;gap:7px;padding:5px 10px;border-radius:999px;background:var(--raised);border:1px solid var(--line);font-size:12.5px;color:var(--muted);white-space:nowrap}
+.pill .dot{width:8px;height:8px;border-radius:50%;background:var(--faint)}
+.pill.ok .dot{background:var(--ok)} .pill.warn .dot{background:var(--warn)} .pill.crit .dot{background:var(--crit)} .pill.acc .dot{background:var(--accent)}
+.pill b{color:var(--text);font-weight:600}
+.topbar .grow{flex:1}
+.stop{background:var(--crit);color:#fff;border:0;border-radius:var(--r);padding:0 22px;height:38px;font-weight:700;letter-spacing:.06em;cursor:pointer;box-shadow:0 0 0 3px var(--crit-soft)}
+.stop:hover{filter:brightness(1.08)}
+
+.main{padding:18px 20px 28px;overflow:auto}
+.screen{display:none}.screen.on{display:block}
+
+/* ───────── карточки и типографика ───────── */
+h2{font-size:12px;text-transform:uppercase;letter-spacing:.1em;color:var(--muted);margin:0 0 10px;font-weight:600;display:flex;align-items:center;gap:8px}
+h2 .state{text-transform:none;letter-spacing:0}
+.grid{display:grid;gap:16px}
+.g3{grid-template-columns:1.15fr 1fr 1fr}
+.g2{grid-template-columns:1fr 1fr}
+.g21{grid-template-columns:1.4fr 1fr}
+@media (max-width:1180px){.g3,.g21{grid-template-columns:1fr 1fr}.g2{grid-template-columns:1fr}}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:var(--r);padding:14px 16px;display:grid;gap:12px;align-content:start}
+.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.row .grow{flex:1}
+.kv{display:grid;grid-template-columns:auto 1fr;gap:4px 14px;font-size:13px;margin:0}
+.kv dt{color:var(--muted);margin:0}.kv dd{margin:0}
+.hint{color:var(--muted);font-size:12.5px;line-height:1.4;max-width:64ch}
+.hint.warn{color:var(--warn)}.hint.crit{color:var(--crit)}
+
+.btn{background:var(--raised);border:1px solid var(--line-strong);border-radius:var(--r-sm);padding:8px 12px;cursor:pointer;line-height:1;display:inline-flex;align-items:center;gap:6px;transition:background .12s,transform .06s}
+.btn:hover{background:var(--line)}
+.btn:active{transform:translateY(1px)}
+.btn.primary{background:var(--accent);color:var(--accent-ink);border-color:transparent;font-weight:600}
+.btn.primary:hover{filter:brightness(1.06)}
+.btn.ghost{background:transparent}
+.btn.danger{background:var(--crit-soft);border-color:var(--crit);color:var(--crit)}
+.btn[disabled]{opacity:.45;cursor:not-allowed}
+.btn.lg{padding:12px 14px;font-size:15px}
+.btn.sm{padding:5px 9px;font-size:12.5px}
+.chips{display:inline-flex;background:var(--sunk);border:1px solid var(--line);border-radius:999px;padding:3px;gap:2px}
+.chips button{border:0;background:none;border-radius:999px;padding:5px 11px;color:var(--muted);cursor:pointer;font-family:"IBM Plex Mono",monospace;font-size:12.5px}
+.chips button[aria-pressed="true"]{background:var(--raised);color:var(--text);box-shadow:0 1px 0 rgba(0,0,0,.2)}
+.chips button[disabled]{opacity:.4;cursor:not-allowed}
+.field{display:grid;gap:4px;font-size:12px;color:var(--muted)}
+.field input,.field select{background:var(--sunk);border:1px solid var(--line-strong);color:var(--text);border-radius:var(--r-sm);padding:7px 9px;font-family:"IBM Plex Mono",monospace;width:96px}
+.field input:invalid{border-color:var(--crit)}
+.field input[type=range]{width:160px;padding:0;background:none;border:0}
+.state{display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border-radius:999px;font-size:12px;font-weight:600}
+.state.ok{background:var(--ok-soft);color:var(--ok)} .state.warn{background:var(--warn-soft);color:var(--warn)} .state.crit{background:var(--crit-soft);color:var(--crit)} .state.acc{background:var(--accent-soft);color:var(--accent)} .state.mute{background:var(--raised);color:var(--muted)}
+.blocker{display:grid;grid-template-columns:1fr auto;align-items:center;gap:10px;background:var(--warn-soft);border:1px solid var(--warn);border-radius:var(--r-sm);padding:9px 12px;font-size:13px}
+.blocker[hidden]{display:none}
+.toggle{display:inline-flex;align-items:center;gap:8px;cursor:pointer;font-size:13px}
+.toggle i{width:34px;height:18px;border-radius:999px;background:var(--line-strong);position:relative;transition:background .15s}
+.toggle i::after{content:"";position:absolute;top:2px;left:2px;width:14px;height:14px;border-radius:50%;background:#fff;transition:left .15s}
+.toggle input{display:none}
+.toggle input:checked+i{background:var(--accent)}.toggle input:checked+i::after{left:18px}
+
+/* джойстик */
+.pad{display:grid;grid-template-columns:repeat(3,64px) 20px 64px;grid-auto-rows:52px;gap:6px;justify-content:start}
+.pad .btn{justify-content:center;font-family:"IBM Plex Mono",monospace;font-size:13px}
+.pad .z{background:var(--accent-soft);border-color:transparent}
+.pad .z:hover{background:var(--accent);color:var(--accent-ink)}
+.pad .home{grid-column:2}
+kbd{font-family:"IBM Plex Mono",monospace;font-size:11px;background:var(--sunk);border:1px solid var(--line-strong);border-bottom-width:2px;border-radius:4px;padding:1px 5px;color:var(--muted)}
+
+/* карта зоны */
+.map{background:var(--sunk);border:1px solid var(--line);border-radius:var(--r);padding:8px;display:grid;grid-template-columns:1fr 64px;gap:8px}
+.map svg{width:100%;height:auto;display:block}
+.legend{display:flex;gap:14px;font-size:11.5px;color:var(--muted);flex-wrap:wrap}
+.legend i{display:inline-block;width:10px;height:10px;border-radius:50%;vertical-align:-1px;margin-right:5px}
+
+/* контроль позиционирования */
+.dev{display:grid;grid-template-columns:auto 1fr;align-items:baseline;gap:12px}
+.dev .big{font-size:38px;font-weight:600;line-height:1;font-family:"IBM Plex Mono",monospace}
+.dev .big small{font-size:14px;color:var(--muted);font-weight:400;margin-left:4px}
+.bars{display:grid;gap:6px}
+.bar{display:grid;grid-template-columns:70px 1fr 64px;align-items:center;gap:10px;font-size:12.5px}
+.bar .track{height:10px;background:var(--sunk);border-radius:99px;position:relative;overflow:hidden}
+.bar .track i{position:absolute;top:0;bottom:0;left:50%;width:2px;background:var(--line-strong)}
+.bar .track b{position:absolute;top:0;bottom:0;background:var(--ok);border-radius:99px;transition:left .3s,width .3s,background .3s}
+.bar .val{text-align:right;color:var(--muted)}
+.queue{display:grid;gap:4px;font-size:12.5px}
+.queue div{display:grid;grid-template-columns:22px 1fr auto;gap:8px;padding:6px 8px;border-radius:var(--r-sm);background:var(--raised)}
+.queue .id{color:var(--faint);font-family:"IBM Plex Mono",monospace}
+.queue .st{font-family:"IBM Plex Mono",monospace;color:var(--muted)}
+.queue div.run{outline:1px solid var(--accent)}
+
+/* калибровка */
+.steps{display:grid;grid-template-columns:repeat(5,1fr);gap:8px}
+.step{border:1px solid var(--line);border-radius:var(--r);padding:12px;display:grid;gap:8px;background:var(--surface);align-content:start;position:relative}
+.step .n{font-family:"IBM Plex Mono",monospace;font-size:11px;color:var(--faint);letter-spacing:.08em}
+.step b{font-size:14px}
+.step.done{border-color:var(--ok)}.step.done .n{color:var(--ok)}.step.done .n::after{content:" · ГОТОВО"}
+.step.now{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+.step.lock{opacity:.55}
+.dirrow{display:grid;grid-template-columns:auto 1fr auto;align-items:center;gap:8px;font-size:12.5px}
+.dirrow .sign{font-family:"IBM Plex Mono",monospace}
+.enc{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.enc div{background:var(--sunk);border-radius:var(--r-sm);padding:8px 10px;font-family:"IBM Plex Mono",monospace}
+.enc small{display:block;color:var(--faint);font-family:"IBM Plex Sans",sans-serif;font-size:11px}
+.enc .d{color:var(--accent)}
+.ladder{display:grid;grid-template-columns:110px 1fr;gap:10px;align-items:stretch}
+.ladder svg{width:100%;height:230px;display:block}
+.res{margin:0;background:var(--sunk);border-radius:var(--r-sm);padding:10px 12px;white-space:pre-wrap;color:var(--muted);font-size:12.5px;line-height:1.5}
+.res b{color:var(--text)}
+
+/* зрение */
+.video{position:relative;background:#0b0d16;border-radius:var(--r);overflow:hidden;aspect-ratio:4/3;border:1px solid var(--line)}
+.video canvas{width:100%;height:100%;display:block}
+.hud{position:absolute;left:10px;top:10px;font-family:"IBM Plex Mono",monospace;font-size:12px;color:#c8d3dc;background:rgba(8,10,22,.7);padding:8px 10px;border-radius:6px;display:grid;gap:2px}
+.hud b{color:#5ee0a0}
+.video .off{position:absolute;inset:0;display:grid;place-items:center;color:#5b6873;font-size:14px;background:#0b0d16}
+.video .off[hidden]{display:none}
+.det{width:100%;border-collapse:collapse;font-size:12.5px}
+.det th{text-align:left;color:var(--muted);font-weight:500;font-size:11.5px;text-transform:uppercase;letter-spacing:.06em;padding:4px 6px;border-bottom:1px solid var(--line)}
+.det td{padding:6px;border-bottom:1px solid var(--line);font-family:"IBM Plex Mono",monospace}
+.det tr:hover td{background:var(--raised)}
+.det .act{font-family:"IBM Plex Sans",sans-serif;white-space:nowrap}
+.det tr.out td{color:var(--faint)}
+.seg{display:grid;grid-template-columns:repeat(3,1fr);gap:0;border:1px solid var(--line-strong);border-radius:var(--r-sm);overflow:hidden}
+.seg button{background:var(--sunk);border:0;padding:10px 8px;cursor:pointer;color:var(--muted);display:grid;gap:2px;text-align:center}
+.seg button b{font-size:13px}.seg button small{font-size:11px}
+.seg button[aria-pressed="true"]{background:var(--accent-soft);color:var(--text)}
+.seg button+button{border-left:1px solid var(--line-strong)}
+.cycle{display:grid;grid-template-columns:repeat(6,1fr);gap:4px}
+.cycle div{background:var(--sunk);border-radius:var(--r-sm);padding:6px 4px;text-align:center;font-size:11px;color:var(--faint);border:1px solid transparent}
+.cycle div.done{color:var(--ok)}.cycle div.now{border-color:var(--accent);color:var(--text);background:var(--accent-soft)}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.stats div{background:var(--raised);border-radius:var(--r-sm);padding:8px 10px}
+.stats b{display:block;font-family:"IBM Plex Mono",monospace;font-size:20px;font-weight:600}
+.stats small{color:var(--muted);font-size:11px}
+
+/* настройки */
+.drv{width:100%;border-collapse:collapse;font-size:12.5px}
+.drv th{text-align:left;color:var(--muted);font-weight:500;font-size:11px;text-transform:uppercase;letter-spacing:.06em;padding:4px 6px;border-bottom:1px solid var(--line)}
+.drv td{padding:6px;border-bottom:1px solid var(--line);font-family:"IBM Plex Mono",monospace}
+.signs{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
+.signs button{background:var(--sunk);border:1px solid var(--line-strong);border-radius:var(--r-sm);padding:8px;cursor:pointer;font-family:"IBM Plex Mono",monospace;display:grid;gap:2px}
+.signs button small{font-family:"IBM Plex Sans",sans-serif;color:var(--muted);font-size:11px}
+.signs button[aria-pressed="true"]{background:var(--accent-soft);border-color:var(--accent)}
+.minimap{background:var(--sunk);border-radius:var(--r-sm);padding:6px}
+.minimap svg{width:100%;height:150px;display:block}
+.ports{display:grid;gap:4px;font-size:12.5px}
+.ports label{display:grid;grid-template-columns:auto 1fr auto;gap:8px;align-items:center;padding:7px 9px;border-radius:var(--r-sm);background:var(--raised);cursor:pointer;font-family:"IBM Plex Mono",monospace}
+.ports label.sys{color:var(--faint)}
+.ports label small{font-family:"IBM Plex Sans",sans-serif;color:var(--muted)}
+
+/* лог */
+.logwrap{display:grid;grid-template-columns:1fr 280px;gap:16px}
+@media (max-width:1180px){.logwrap{grid-template-columns:1fr}}
+.log{background:var(--sunk);border:1px solid var(--line);border-radius:var(--r);padding:10px 12px;height:480px;overflow:auto;font-family:"IBM Plex Mono",monospace;font-size:12.5px;display:grid;gap:2px;align-content:start}
+.log .tx{color:var(--ok)}.log .rx{color:var(--accent)}.log .er{color:var(--crit)}.log .ap{color:var(--muted)}.log .wa{color:var(--warn)}
+.log time{color:var(--faint);margin-right:8px}
+.log mark{background:var(--warn-soft);color:inherit;border-radius:2px}
+.cmd{display:grid;grid-template-columns:1fr auto;gap:8px}
+.cmd input{width:100%}
+.quick{display:grid;gap:6px}
+.quick button{justify-content:space-between}
+.quick code{color:var(--muted);font-size:11.5px}
+.errs{display:grid;gap:4px;font-size:12.5px}
+.errs div{padding:6px 8px;border-radius:var(--r-sm);background:var(--crit-soft);color:var(--crit);font-family:"IBM Plex Mono",monospace}
+
+/* тосты */
+.toasts{position:fixed;right:18px;bottom:18px;display:grid;gap:8px;z-index:9}
+.toast{background:var(--raised);border:1px solid var(--line-strong);border-left:4px solid var(--accent);border-radius:var(--r-sm);padding:10px 12px;font-size:13px;box-shadow:var(--shadow);max-width:380px;animation:in .18s ease-out}
+.toast.crit{border-left-color:var(--crit)}.toast.ok{border-left-color:var(--ok)}.toast.warn{border-left-color:var(--warn)}
+@keyframes in{from{transform:translateY(6px);opacity:0}}
+.mock{position:fixed;left:220px;bottom:10px;font-size:11px;color:var(--faint);pointer-events:none}
+</style>
+
+<div class="app">
+  <aside class="rail">
+    <div class="brand"><div class="mark">Δ</div><div><b>RoboCookie</b><small>Control · ESP32 · RS485</small></div></div>
+    <nav class="nav" id="nav">
+      <button data-s="control" aria-current="page">Управление <span class="k">1</span></button>
+      <button data-s="cal">Калибровка <span class="k">2</span></button>
+      <button data-s="vision">Зрение <span class="k">3</span></button>
+      <button data-s="settings">Настройки <span class="k">4</span></button>
+      <button data-s="log">Лог <span class="badge" id="errBadge" hidden>0</span><span class="k">5</span></button>
+    </nav>
+    <div class="spacer"></div>
+    <div class="conn">
+      <div class="port">★ <b>/dev/cu.usbserial-0001</b><br>CP2102 · 115200</div>
+      <div class="row"><span class="state ok" id="connState">подключено</span><span class="state acc">fw 3.0-esp32</span></div>
+      <button class="btn" id="connBtn">Отключить</button>
+    </div>
+  </aside>
+
+  <header class="topbar">
+    <span class="pill ok" id="pSync"><span class="dot"></span>Синхронизация <b>есть</b></span>
+    <span class="pill acc"><span class="dot"></span>Позиция <b class="num" id="pPos">0.0 · 0.0 · 700.0</b></span>
+    <span class="pill" id="pQueue"><span class="dot"></span>Очередь <b class="num" id="pQ">0</b></span>
+    <span class="pill ok" id="pVerify"><span class="dot"></span>Энкодеры <b id="pVer">0.3 мм ✓</b></span>
+    <span class="pill" id="pMode"><span class="dot"></span>Режим <b id="pModeV">ручной</b></span>
+    <span class="grow"></span>
+    <button class="stop" id="stopBtn" title="Esc">■ СТОП</button>
+  </header>
+
+  <main class="main">
+
+    <!-- ═══════════ УПРАВЛЕНИЕ ═══════════ -->
+    <section class="screen on" id="s-control">
+      <div class="blocker" id="blocker" hidden>
+        <span>Плата не знает, где схват — координатные движения отклоняются. Синхронизируй позицию.</span>
+        <button class="btn primary" data-act="setpos()">SetPos сейчас</button>
+      </div>
+      <div class="grid g3" style="margin-top:12px">
+        <div class="card">
+          <h2>Рабочая область</h2>
+          <div class="map">
+            <svg viewBox="-380 -380 760 760" id="map" aria-label="Вид сверху: рабочая зона X/Y">
+              <defs><pattern id="gr" width="50" height="50" patternUnits="userSpaceOnUse"><path d="M50 0H0V50" fill="none" stroke="var(--line)" stroke-width="1"/></pattern></defs>
+              <rect x="-380" y="-380" width="760" height="760" fill="url(#gr)"/>
+              <rect id="box" x="-350" y="-350" width="700" height="700" fill="var(--accent-soft)" stroke="var(--accent)" stroke-opacity=".5" stroke-dasharray="6 6"/>
+              <rect x="-40" y="60" width="80" height="80" fill="var(--warn-soft)" stroke="var(--warn)" rx="6"/>
+              <text x="0" y="108" text-anchor="middle" font-size="18" fill="var(--warn)" font-family="IBM Plex Mono">сброс</text>
+              <line x1="-350" y1="0" x2="350" y2="0" stroke="var(--line-strong)"/><line x1="0" y1="-350" x2="0" y2="350" stroke="var(--line-strong)"/>
+              <text x="340" y="-8" text-anchor="end" font-size="18" fill="var(--muted)" font-family="IBM Plex Mono">X +350</text>
+              <text x="8" y="-330" font-size="18" fill="var(--muted)" font-family="IBM Plex Mono">Y +350</text>
+              <g id="dets"></g>
+              <circle id="tgt" r="11" fill="none" stroke="var(--accent)" stroke-dasharray="4 3" cx="0" cy="0"/>
+              <g id="cur"><circle r="9" fill="var(--accent)" cx="0" cy="0"/><circle r="18" fill="none" stroke="var(--accent)" stroke-opacity=".4" cx="0" cy="0"/></g>
+            </svg>
+            <svg viewBox="0 0 64 380" id="zg" aria-label="Шкала Z">
+              <rect x="26" y="20" width="12" height="340" rx="6" fill="var(--sunk)" stroke="var(--line-strong)"/>
+              <rect id="zfill" x="26" y="20" width="12" height="0" rx="6" fill="var(--accent-soft)"/>
+              <text x="32" y="12" text-anchor="middle" font-size="10" fill="var(--muted)" font-family="IBM Plex Mono" id="zminT">450</text>
+              <text x="32" y="375" text-anchor="middle" font-size="10" fill="var(--muted)" font-family="IBM Plex Mono" id="zmaxT">1000</text>
+              <line id="zhome" x1="18" x2="46" y1="0" y2="0" stroke="var(--muted)"/><text id="zhomeT" x="48" y="0" font-size="9" fill="var(--muted)" font-family="IBM Plex Mono">дом</text>
+              <line id="zpick" x1="18" x2="46" y1="0" y2="0" stroke="var(--warn)"/><text id="zpickT" x="48" y="0" font-size="9" fill="var(--warn)" font-family="IBM Plex Mono">захв</text>
+              <circle id="zcur" cx="32" cy="0" r="8" fill="var(--accent)"/>
+            </svg>
+          </div>
+          <div class="legend"><span><i style="background:var(--accent)"></i>схват</span><span><i style="background:var(--accent);opacity:.4"></i>цель</span><span><i style="background:var(--warn)"></i>зона сброса</span><span><i style="background:var(--ok)"></i>печенье в кадре</span></div>
+          <div class="hint">Пунктир — коробка границ; настоящий предел — углы плеч, плата проверяет каждую точку. Меньше Z = выше: шкала 450 вверху, 1000 внизу.</div>
+        </div>
+
+        <div class="card">
+          <h2>Движение <span class="hint" style="margin-left:auto"><kbd>←↑↓→</kbd> X/Y &nbsp;<kbd>PgUp</kbd><kbd>PgDn</kbd> Z</span></h2>
+          <div class="row"><span style="color:var(--muted);font-size:12.5px">Шаг, мм</span>
+            <div class="chips" id="stepChips"><button>5</button><button>10</button><button aria-pressed="true">20</button><button>50</button><button>100</button></div>
+          </div>
+          <div class="pad" id="pad">
+            <button class="btn" data-j="-1,1">↖</button><button class="btn" data-j="0,1">Y+</button><button class="btn" data-j="1,1">↗</button><span></span><button class="btn z" data-z="-1">Z ↑</button>
+            <button class="btn" data-j="-1,0">X−</button><button class="btn home" data-act="home()">дом</button><button class="btn" data-j="1,0">X+</button><span></span><button class="btn z" data-z="1">Z ↓</button>
+            <button class="btn" data-j="-1,-1">↙</button><button class="btn" data-j="0,-1">Y−</button><button class="btn" data-j="1,-1">↘</button>
+          </div>
+          <div class="row">
+            <label class="field">X<input class="num" id="ax" value="0" inputmode="decimal"></label>
+            <label class="field">Y<input class="num" id="ay" value="0" inputmode="decimal"></label>
+            <label class="field">Z<input class="num" id="az" value="700" inputmode="decimal"></label>
+            <button class="btn" data-act="moveAbs()" style="align-self:end">Ехать</button>
+            <button class="btn ghost" data-act="setpos()" style="align-self:end">SetPos здесь</button>
+          </div>
+          <div class="hint" id="moveHint">Проверка до отправки: коробка границ и углы плеч −50…+75°. Недостижимая точка не уйдёт на плату.</div>
+          <h2 style="margin-top:6px">Захват</h2>
+          <div class="row">
+            <button class="btn" id="gripBtn" data-act="grip()">Сжать</button>
+            <button class="btn" id="vacBtn" data-act="vac()">Вакуум выкл</button>
+            <span class="state mute" id="gripState">серво 90°</span>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Контроль по энкодерам</h2>
+          <div class="dev"><div class="big" id="devBig">0.3<small>мм</small></div><div><span class="state ok" id="devState">в допуске</span><div class="hint" id="devHint">после каждого движения: ждём, пока валы замрут, потом сравниваем факт с заданием</div></div></div>
+          <dl class="kv"><dt>Задание</dt><dd class="num" id="vT">0.0 · 0.0 · 700.0</dd><dt>Факт</dt><dd class="num" id="vA">0.1 · 0.1 · 699.9</dd><dt>Успокоение</dt><dd class="num" id="vS">80 мс</dd></dl>
+          <div class="bars" id="bars">
+            <div class="bar"><span>мотор 1</span><div class="track"><i></i><b></b></div><span class="val num">+0.0</span></div>
+            <div class="bar"><span>мотор 2</span><div class="track"><i></i><b></b></div><span class="val num">+0.2</span></div>
+            <div class="bar"><span>мотор 3</span><div class="track"><i></i><b></b></div><span class="val num">−0.2</span></div>
+          </div>
+          <div class="hint">Шкала ±10 импульсов, допуск 4. Ошибка мотора 2 при перекосе платформы видна здесь раньше, чем глазами.</div>
+          <h2 style="margin-top:6px">Очередь на плате</h2>
+          <div class="queue" id="queue"><div><span class="id">—</span><span>пусто</span><span class="st"></span></div></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ═══════════ КАЛИБРОВКА ═══════════ -->
+    <section class="screen" id="s-cal">
+      <div class="steps" id="steps">
+        <div class="step now" data-i="0"><span class="n">ШАГ 1</span><b>Направления</b>
+          <span class="hint">Дёрнуть мотор на +80 и сказать, куда пошло плечо. «Вверх» переворачивает знак.</span>
+          <div class="dirrow" id="dir1"><span>мотор 1 <span class="sign">−1</span></span><button class="btn sm" data-act="dirTest(1)">+80</button><span><button class="btn sm" data-act="dirAns(1,'down')">↓</button> <button class="btn sm" data-act="dirAns(1,'up')">↑</button></span></div>
+          <div class="dirrow" id="dir2"><span>мотор 2 <span class="sign">−1</span></span><button class="btn sm" data-act="dirTest(2)">+80</button><span><button class="btn sm" data-act="dirAns(2,'down')">↓</button> <button class="btn sm" data-act="dirAns(2,'up')">↑</button></span></div>
+          <div class="dirrow" id="dir3"><span>мотор 3 <span class="sign">−1</span></span><button class="btn sm" data-act="dirTest(3)">+80</button><span><button class="btn sm" data-act="dirAns(3,'down')">↓</button> <button class="btn sm" data-act="dirAns(3,'up')">↑</button></span></div>
+        </div>
+        <div class="step lock" data-i="1"><span class="n">ШАГ 2</span><b>Верх</b><span class="hint">Джогом до верхней точки, затем запомнить</span><button class="btn primary" data-act="capture('top')" id="capTop" disabled>Запомнить верх</button><span class="num hint" id="capT">— не запомнен —</span></div>
+        <div class="step lock" data-i="2"><span class="n">ШАГ 3</span><b>Низ</b><span class="hint">До рабочей нижней точки — где конвейер, с запасом</span><button class="btn primary" data-act="capture('bot')" disabled id="capBot">Запомнить низ</button><span class="num hint" id="capB">— не запомнен —</span></div>
+        <div class="step lock" data-i="3"><span class="n">ШАГ 4</span><b>Линейка</b><label class="field">верх → низ, мм<input class="num" id="dist" placeholder="напр. 280" data-in="calPreview"></label><label class="field">до платформы внизу, мм <small>(необязательно)</small><input class="num" id="zabs" placeholder="700+" data-in="calPreview"></label></div>
+        <div class="step lock" data-i="4"><span class="n">ШАГ 5</span><b>Применить</b><span class="hint">Редуктор, зона Z и дом — в память платы, потом SetPos на текущей высоте</span><button class="btn primary" data-act="applyCal()" id="applyCal" disabled>Применить и сохранить</button></div>
+      </div>
+      <div class="grid g2" style="margin-top:16px">
+        <div class="card">
+          <h2>Джог для калибровки · энкодеры живьём <span class="state acc" id="followState">слежение вкл</span></h2>
+          <div class="row"><button class="btn lg" data-act="calJog(-1)">▲ выше</button><button class="btn lg" data-act="calJog(1)">▼ ниже</button>
+            <div class="chips" id="calStep"><button>10</button><button aria-pressed="true">40</button><button>160</button></div><span class="hint">импульсов · мимо кинематики · пределы не проверяются</span></div>
+          <div class="enc" id="enc"><div><small>мотор 1</small><span id="e1">137</span> <span class="d" id="d1">Δ +0</span></div><div><small>мотор 2</small><span id="e2">138</span> <span class="d" id="d2">Δ +0</span></div><div><small>мотор 3</small><span id="e3">138</span> <span class="d" id="d3">Δ +0</span></div></div>
+          <div class="hint">Положение берётся с энкодеров (16384 тиков/оборот вала). Если двигать платформу руками, а Δ стоит — валы не крутятся: плечи ходят в люфтах шарниров. На этом стенде — только джогом.</div>
+          <div class="row"><button class="btn ghost" data-act="toast('Моторы отпущены — платформа НЕ держится. Придерживай.','warn')">Отпустить моторы</button><button class="btn ghost" data-act="toast('Моторы включены','ok')">Включить моторы</button><button class="btn ghost" data-act="resetCal()">Сбросить точки</button></div>
+        </div>
+        <div class="card">
+          <h2>Результат</h2>
+          <div class="ladder">
+            <svg viewBox="0 0 110 230" id="ladder">
+              <rect x="50" y="10" width="10" height="210" rx="5" fill="var(--sunk)" stroke="var(--line-strong)"/>
+              <g id="lTop" opacity=".3"><line x1="30" x2="80" y1="40" y2="40" stroke="var(--ok)" stroke-width="2"/><text x="84" y="44" font-size="10" fill="var(--ok)" font-family="IBM Plex Mono" id="lTopT">верх</text></g>
+              <g id="lHome" opacity=".3"><line x1="30" x2="80" y1="115" y2="115" stroke="var(--muted)" stroke-width="2"/><text x="84" y="119" font-size="10" fill="var(--muted)" font-family="IBM Plex Mono" id="lHomeT">дом</text></g>
+              <g id="lBot" opacity=".3"><line x1="30" x2="80" y1="190" y2="190" stroke="var(--warn)" stroke-width="2"/><text x="84" y="194" font-size="10" fill="var(--warn)" font-family="IBM Plex Mono" id="lBotT">низ</text></g>
+              <circle id="lCur" cx="55" cy="115" r="7" fill="var(--accent)"/>
+            </svg>
+            <pre class="res" id="calOut">Отметь направления, запомни верх и низ, введи расстояние — здесь появятся редуктор, зона Z, дом и текущая высота.</pre>
+          </div>
+          <h2 style="margin-top:6px">Быстро: редуктор по одному ходу</h2>
+          <div class="row"><label class="field">скомандовал Z↓, мм<input class="num" id="qc" value="50"></label><label class="field">линейка показала, мм<input class="num" id="qm" placeholder="10"></label><button class="btn" data-act="quick()" style="align-self:end">Посчитать</button></div>
+          <div class="hint num" id="qr">редуктор = текущий × скомандовано ÷ измерено</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ═══════════ ЗРЕНИЕ ═══════════ -->
+    <section class="screen" id="s-vision">
+      <div class="grid g21">
+        <div class="card">
+          <div class="video"><canvas id="cv" width="640" height="480"></canvas><div class="off" id="cvOff" hidden>Зрение выключено</div><div class="hud" id="hud"><span>FPS <b id="fps">62</b> · <b id="devHud">GPU APPLE (MPS) 13 ms</b></span><span>TOTAL <b id="tot">0</b> · IN FRAME <b id="inf">2</b></span><span>SERIAL <b>ONLINE</b> · <b id="hudState">READY</b></span></div></div>
+          <div class="row">
+            <button class="btn primary" id="cvBtn" data-act="cvToggle()">■ Стоп зрения</button>
+            <label class="field">камера<select><option>0 — встроенная</option><option selected>1 — конвейер (USB)</option><option>2</option></select></label>
+            <label class="field">модель<div class="chips" id="modelChips"><button>nano</button><button aria-pressed="true">small</button><button>medium</button></div></label>
+            <label class="field">conf ≥ <span class="num" id="confV">0.40</span><input type="range" min="0.1" max="0.9" step="0.05" value="0.4" data-in="confInput"></label>
+            <label class="field">H камеры, мм<input class="num" value="400"></label>
+          </div>
+          <div class="row"><span class="hint">Вычислитель</span><div class="chips" id="devChips"><button>CPU · 45 ms</button><button aria-pressed="true">GPU Apple · 13 ms</button><button disabled title="видеокарты NVIDIA нет">CUDA —</button><button disabled title="ultralytics не поддерживает MLX; на Mac его роль выполняет mps">MLX —</button></div><span class="grow"></span><button class="btn ghost sm" data-act="toast('CPU 45 мс (22 к/с) · GPU Apple 13 мс (80 к/с)','ok')">Замерить</button></div>
+          <div class="hint">Координаты печенья считаются от центра кадра: (0,0) = центр зоны робота. Если мм не сходятся с линейкой — подстрой H камеры или сделай калибровку камеры.</div>
+        </div>
+        <div class="card">
+          <h2>Автоматический режим</h2>
+          <div class="seg" id="seg"><button aria-pressed="true" data-m="off"><b>Смотреть</b><small>роботу ничего не уходит</small></button><button data-m="move"><b>Ехать</b><small>к лучшей детекции</small></button><button data-m="pick"><b>Захват</b><small>цикл на плате</small></button></div>
+          <div class="cycle" id="cycle"><div>подлёт</div><div>опускание</div><div>захват</div><div>подъём</div><div>перенос</div><div>сброс</div></div>
+          <div class="row"><label class="field">Z подлёта<input class="num" id="zApp" value="620"></label><label class="field">Z захвата<input class="num" id="zPick" value="690" data-in="pickCheck"></label><label class="field">сброс X<input class="num" value="0"></label><label class="field">сброс Y<input class="num" value="100"></label></div>
+          <div class="row"><label class="field">предел XY<input class="num" value="300"></label><label class="field">мин. conf<input class="num" value="0.50"></label><label class="toggle" style="align-self:end"><input type="checkbox" checked><i></i>цикл на стороне платы</label><label class="toggle" style="align-self:end"><input type="checkbox"><i></i>вакуум вместо серво</label></div>
+          <div class="hint" id="pickHint">Z захвата больше Z подлёта (меньше Z = выше). Проверяется до отправки.</div>
+          <div class="stats"><div><b id="stDet">0</b><small>печенья всего</small></div><div><b id="stCmd">0</b><small>команд отправлено</small></div><div><b id="stCyc">0</b><small>циклов захвата</small></div></div>
+          <h2 style="margin-top:6px">Печенье в кадре · <span id="detN">2</span></h2>
+          <table class="det"><thead><tr><th>id</th><th>X мм</th><th>Y мм</th><th>мм/с</th><th>conf</th><th></th></tr></thead><tbody id="detRows"></tbody></table>
+          <div class="hint">Серым — вне предела XY или ниже мин. conf: авто-режим их не берёт.</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ═══════════ НАСТРОЙКИ ═══════════ -->
+    <section class="screen" id="s-settings">
+      <div class="grid g3">
+        <div class="card"><h2>Рабочая область <span class="state ok" style="margin-left:auto" id="wsSaved">в памяти платы</span></h2>
+          <div class="minimap"><svg viewBox="-400 -400 800 800" id="mini"><rect x="-400" y="-400" width="800" height="800" fill="none"/><circle r="505" fill="var(--accent-soft)" stroke="var(--accent)" stroke-opacity=".35"/><rect id="miniBox" x="-350" y="-350" width="700" height="700" fill="none" stroke="var(--accent)" stroke-width="3" stroke-dasharray="10 8"/><text x="0" y="-360" text-anchor="middle" font-size="26" fill="var(--muted)" font-family="IBM Plex Mono" id="miniT">±350 · Z 450…1000</text></svg></div>
+          <div class="row"><label class="field">X ±<input class="num" id="wx" value="350" data-in="wsPreview"></label><label class="field">Y ±<input class="num" id="wy" value="350" data-in="wsPreview"></label><label class="field">дом Z<input class="num" id="wh" value="700"></label></div>
+          <div class="row"><label class="field">Z мин (верх)<input class="num" id="wzmin" value="450" data-in="wsPreview"></label><label class="field">Z макс (низ)<input class="num" id="wzmax" value="1000" data-in="wsPreview"></label></div>
+          <div class="row"><label class="field">угол мин<input class="num" value="-50"></label><label class="field">угол макс<input class="num" value="75"></label></div>
+          <div class="row"><button class="btn primary" data-act="wsApply(true)">Применить и сохранить</button><button class="btn" data-act="wsApply(false)">Только применить</button><button class="btn ghost" data-act="wsMax()">Максимум по геометрии</button><button class="btn ghost" data-act="toast('Заводские значения, память платы стёрта','warn')">Заводские</button></div>
+          <div class="hint">Коробка. Настоящий предел — углы плеч; плата проверяет каждую точку. Смена зоны сбрасывает синхронизацию.</div>
+        </div>
+        <div class="card"><h2>Привод</h2>
+          <div class="row"><label class="field">редуктор мотор→плечо<input class="num" id="gearIn" value="1.000"></label><span class="state warn" id="gearState" style="align-self:end">не калиброван</span><span class="hint" style="align-self:end">имп./градус плеча: <span class="num" id="spd">8.89</span></span></div>
+          <span class="hint">Знаки моторов — если при общем «вниз» одно плечо идёт вверх, переверни его знак</span>
+          <div class="signs" id="signs"><button aria-pressed="true" data-m="0">−1<small>мотор 1</small></button><button data-m="1">+1<small>мотор 2</small></button><button aria-pressed="true" data-m="2">−1<small>мотор 3</small></button></div>
+          <div class="row"><label class="field">рабочий ток, мА<select id="ma"><option>2400</option><option>2800</option><option selected>3200</option><option>3600</option><option>4000</option></select></label><label class="field">удержание, %<select><option>30</option><option selected>50</option><option>70</option></select></label><label class="field">скорость, об/мин<input class="num" value="600"></label><button class="btn" style="align-self:end" data-act="toast('Ток 3200 мА · удержание 50 % · подтвердили драйверы 1, 2, 3','ok')">Задать</button></div>
+          <div class="hint">MKS SERVO57D: 12–24 В, 0…5200 мА шагом 400, заводское 3200. Больше ток — больше момент и нагрев; выше номинала мотора не ставить.</div>
+          <h2 style="margin-top:6px">Драйверы <button class="btn sm ghost" style="margin-left:auto" data-act="drvPoll()">Опросить</button></h2>
+          <table class="drv"><thead><tr><th>адрес</th><th>состояние</th><th>защита</th><th>питание</th><th>энкодер</th><th>ошибка</th></tr></thead><tbody id="drvRows"></tbody></table>
+        </div>
+        <div class="card"><h2>Контроль и защита</h2>
+          <label class="toggle"><input type="checkbox" checked><i></i>проверять энкодеры после каждого движения</label>
+          <label class="field">допуск, импульсов: <span class="num" id="tolV">4</span> (≈ <span class="num" id="tolD">0.45</span>° вала)<input type="range" min="1" max="12" value="4" data-in="tolInput"></label>
+          <div class="row"><label class="field">ожидание успокоения, мс<input class="num" value="500"></label><label class="field">таймаут цикла захвата, с<input class="num" value="60"></label></div>
+          <div class="row"><button class="btn ghost" data-act="toast('Защита от заклинивания снята у всех трёх')">Снять защиту</button><button class="btn ghost" data-act="toast('Счётчики драйверов обнулены · нужен SetPos','warn')">Обнулить энкодеры</button></div>
+          <h2 style="margin-top:6px">Подключение</h2>
+          <div class="ports">
+            <label><input type="radio" name="port" checked><span>★ /dev/cu.usbserial-0001</span><small>CP2102 · плата</small></label>
+            <label class="sys"><input type="radio" name="port"><span>/dev/cu.debug-console</span><small>системный, не плата</small></label>
+            <label class="sys"><input type="radio" name="port"><span>/dev/cu.Bluetooth-Incoming-Port</span><small>системный, не плата</small></label>
+          </div>
+          <div class="row"><label class="toggle"><input type="checkbox" checked><i></i>подключаться к плате при запуске</label><label class="toggle"><input type="checkbox"><i></i>симулятор без платы</label></div>
+          <div class="hint">Если после подключения нет ни одной строки RX за 3 с — приложение само скажет, что порт не тот.</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ═══════════ ЛОГ ═══════════ -->
+    <section class="screen" id="s-log">
+      <div class="logwrap">
+        <div class="card">
+          <div class="row"><div class="chips" id="logFilter"><button aria-pressed="true">все</button><button>TX</button><button>RX</button><button>ошибки</button><button>события</button></div>
+            <label class="field" style="flex:1;min-width:160px"><input class="num" id="logSearch" placeholder="поиск: done, NEED_SETPOS, id:7…" style="width:100%" data-in="renderLog"></label>
+            <label class="toggle"><input type="checkbox" id="autoscroll" checked><i></i>автопрокрутка</label>
+            <button class="btn ghost sm" data-act="clearLog()">Очистить</button><button class="btn ghost sm" data-act="toast('lifecycle.log сохранён в папку проекта','ok')">Экспорт</button></div>
+          <div class="log" id="log"></div>
+          <div class="cmd"><label class="field" style="width:100%">строка или JSON для платы<input class="num" id="cmdIn" placeholder='{"type":"status"}' style="width:100%"></label><button class="btn" style="align-self:end" data-act="sendCmd()">Отправить</button></div>
+        </div>
+        <div class="card">
+          <h2>Быстрые команды</h2>
+          <div class="quick">
+            <button class="btn" data-act="quickCmd('info')">info <code>лимиты, прошивка</code></button>
+            <button class="btn" data-act="quickCmd('status')">status <code>поза, очередь</code></button>
+            <button class="btn" data-act="quickCmd('verify')">verify <code>энкодеры vs задание</code></button>
+            <button class="btn" data-act="quickCmd('drv')">drv <code>состояние драйверов</code></button>
+            <button class="btn" data-act="quickCmd('clear')">clear <code>очистить очередь</code></button>
+          </div>
+          <h2 style="margin-top:6px">Последние ошибки</h2>
+          <div class="errs" id="errs"><div style="background:var(--raised);color:var(--muted)">ошибок не было</div></div>
+          <h2 style="margin-top:6px">Протокол</h2>
+          <div class="hint">JSON построчно, 115200. У команды может быть <span class="num">id</span> — он возвращается в <span class="num">done</span>. <span class="num">done</span> приходит, когда валы физически замерли, с полями <span class="num">enc</span>, <span class="num">err</span>, <span class="num">settle_ms</span>.</div>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+<div class="toasts" id="toasts"></div>
+<div class="mock">макет · плата и зрение эмулируются</div>
+
+<script>
+/* ───────── модель робота (имитация платы) ───────── */
+const S={x:0,y:0,z:700,synced:true,connected:true,step:20,queue:[],grip:false,vac:false,mode:'off',gear:1,enc:[137,138,138],encBase:[137,138,138],cap:{},calStep:40,tot:0,busy:false,cvOn:true,dirs:[-1,1,-1],dirAns:{},cmds:0,cycles:0,errCount:0,cycleStep:-1};
+const LIM={x:350,y:350,zmin:450,zmax:1000,amin:-50,amax:75};
+const $=id=>document.getElementById(id);
+const LOG=[];let logFilter='все';
+
+/* IK как в прошивке — чтобы макет отклонял недостижимые точки честно */
+function armAngle(x,y,z,phi){const t=68.4-28.8,p=phi*Math.PI/180,x0=x*Math.cos(p)+y*Math.sin(p),y0=y*Math.cos(p)-x*Math.sin(p)-t,z0=-z;if(Math.abs(z0)<.001)return null;const a=(x0*x0+y0*y0+z0*z0+355*355-710*710)/(2*z0),b=-y0/z0,d=-((a+b*(-t))**2)+355*355*(b*b+1);if(d<0)return null;const yj=((-t)-a*b-Math.sqrt(d))/(b*b+1),zj=a+b*yj;return Math.atan2(-zj,(-t-yj))*180/Math.PI}
+function check(x,y,z){if(Math.abs(x)>LIM.x||Math.abs(y)>LIM.y)return`X/Y вне ±${LIM.x}`;if(z<LIM.zmin||z>LIM.zmax)return`Z ${z} вне ${LIM.zmin}…${LIM.zmax} (меньше Z = выше)`;for(const m of[-90,30,150]){const a=armAngle(x,y,z,m);if(a==null)return'кинематика не решается';if(a<LIM.amin||a>LIM.amax)return`плечо ${[-90,30,150].indexOf(m)+1}: угол ${a.toFixed(1)}° вне ${LIM.amin}…${LIM.amax}°`}return null}
+
+function log(kind,text){LOG.push({t:new Date().toTimeString().slice(0,8),k:kind,text});if(LOG.length>500)LOG.shift();if(kind==='er'){S.errCount++;$('errBadge').hidden=false;$('errBadge').textContent=S.errCount;renderErrs()}renderLog()}
+function renderLog(){const el=$('log');const f={все:null,TX:'tx',RX:'rx',ошибки:'er',события:'ap'}[logFilter];const q=($('logSearch')?.value||'').trim().toLowerCase();el.innerHTML=LOG.filter(l=>(!f||l.k===f)&&(!q||l.text.toLowerCase().includes(q))).slice(-250).map(l=>{let t=l.text.replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));if(q){const i=t.toLowerCase().indexOf(q);if(i>=0)t=t.slice(0,i)+'<mark>'+t.slice(i,i+q.length)+'</mark>'+t.slice(i+q.length)}return`<div class="${l.k}"><time>${l.t}</time>${t}</div>`}).join('');if($('autoscroll')?.checked)el.scrollTop=el.scrollHeight}
+function renderErrs(){const e=LOG.filter(l=>l.k==='er').slice(-5).reverse();$('errs').innerHTML=e.length?e.map(l=>`<div>${l.t} ${l.text.replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]))}</div>`).join(''):'<div style="background:var(--raised);color:var(--muted)">ошибок не было</div>'}
+function toast(text,kind=''){const t=document.createElement('div');t.className='toast '+kind;t.textContent=text;$('toasts').appendChild(t);setTimeout(()=>t.remove(),3600)}
+function tx(o){S.cmds++;$('stCmd').textContent=S.cmds;log('tx','TX> '+JSON.stringify(o))}function rx(o){log('rx','RX< '+JSON.stringify(o))}
+
+/* ───────── отрисовка состояния ───────── */
+function render(){
+  $('pPos').textContent=`${S.x.toFixed(1)} · ${S.y.toFixed(1)} · ${S.z.toFixed(1)}`;
+  $('pSync').className='pill '+(S.synced?'ok':'warn');$('pSync').querySelector('b').textContent=S.synced?'есть':'нужен SetPos';
+  $('blocker').hidden=S.synced;
+  document.querySelectorAll('#pad .btn').forEach(b=>b.disabled=!S.synced||S.busy);
+  $('pQ').textContent=S.queue.length;$('pQueue').className='pill '+(S.queue.length?'acc':'');
+  $('pModeV').textContent={off:'ручной',move:'ехать к печенью',pick:'захват'}[S.mode];$('pMode').className='pill '+(S.mode==='off'?'':'acc');
+  $('cur').setAttribute('transform',`translate(${S.x},${-S.y})`);
+  const zr=LIM.zmax-LIM.zmin,zy=20+340*(S.z-LIM.zmin)/zr;$('zcur').setAttribute('cy',zy);$('zfill').setAttribute('height',Math.max(0,zy-20));
+  $('zminT').textContent=LIM.zmin;$('zmaxT').textContent=LIM.zmax;
+  const zh=20+340*(700-LIM.zmin)/zr,zp=20+340*(+($('zPick').value||690)-LIM.zmin)/zr;
+  $('zhome').setAttribute('y1',zh);$('zhome').setAttribute('y2',zh);$('zhomeT').setAttribute('y',zh+3);$('zpick').setAttribute('y1',zp);$('zpick').setAttribute('y2',zp);$('zpickT').setAttribute('y',zp+3);
+  $('box').setAttribute('x',-LIM.x);$('box').setAttribute('y',-LIM.y);$('box').setAttribute('width',2*LIM.x);$('box').setAttribute('height',2*LIM.y);
+  $('vT').textContent=`${S.x.toFixed(1)} · ${S.y.toFixed(1)} · ${S.z.toFixed(1)}`;
+  $('gripBtn').textContent=S.grip?'Разжать':'Сжать';$('gripState').textContent=S.grip?'серво 30° · зажат':'серво 90°';$('vacBtn').textContent=S.vac?'Вакуум вкл':'Вакуум выкл';$('vacBtn').style.background=S.vac?'var(--accent-soft)':'';
+  $('queue').innerHTML=S.queue.length?S.queue.map((q,i)=>`<div class="${i===0?'run':''}"><span class="id">${q.id}</span><span>${q.text}</span><span class="st">${i===0?'едет':'ждёт'}</span></div>`).join(''):'<div><span class="id">—</span><span>пусто</span><span class="st"></span></div>';
+  ['e1','e2','e3'].forEach((id,i)=>{$(id).textContent=S.enc[i];const d=S.enc[i]-S.encBase[i];$('d'+(i+1)).textContent='Δ '+(d>=0?'+':'')+d});
+  const lz=z=>10+210*(z-LIM.zmin)/zr;$('lCur').setAttribute('cy',lz(S.z));
+  [...$('cycle').children].forEach((c,i)=>{c.className=i<S.cycleStep?'done':i===S.cycleStep?'now':''});
+  $('hudState').textContent=S.busy?(S.mode==='pick'?'PICK':'MOVING'):'READY';
+}
+
+/* ───────── команды ───────── */
+function setpos(){const x=+$('ax').value,y=+$('ay').value,z=+$('az').value;const p=check(x,y,z);if(p){toast('SetPos: '+p,'crit');return}tx({type:'setpos',x,y,z});setTimeout(()=>{S.x=x;S.y=y;S.z=z;S.synced=true;S.encBase=[...S.enc];rx({status:'position_synced',x,y,z});toast('Позиция синхронизирована','ok');render()},90)}
+function moveTo(x,y,z,label,cyc){if(!S.synced){toast('Нужен SetPos — плата отклонит движение','warn');return false}const p=check(x,y,z);if(p){$('moveHint').textContent='Не отправлено: '+p;$('moveHint').className='hint crit';toast('Не отправлено: '+p,'crit');log('er','! '+p);return false}$('moveHint').className='hint';$('moveHint').textContent=`Отправлено ${label}`;const id=++moveTo.n;S.queue.push({id,text:label,x,y,z,cyc});tx({type:'move',x,y,z,id});rx({status:'queued',id,q:S.queue.length});$('tgt').setAttribute('transform',`translate(${x},${-y})`);render();pump();return true}
+moveTo.n=0;
+function pump(){if(S.busy||!S.queue.length)return;const q=S.queue[0];S.busy=true;if(q.cyc!=null)S.cycleStep=q.cyc;render();rx({status:'moving',id:q.id,x:q.x,y:q.y,z:q.z,eta:1500});const x0=S.x,y0=S.y,z0=S.z,t0=performance.now(),dur=260+Math.hypot(q.x-x0,q.y-y0,q.z-z0)*2;(function f(){const k=Math.min(1,(performance.now()-t0)/dur),e=k<.5?2*k*k:1-((-2*k+2)**2)/2;S.x=x0+(q.x-x0)*e;S.y=y0+(q.y-y0)*e;S.z=z0+(q.z-z0)*e;render();if(k<1)requestAnimationFrame(f);else settle(q)})()}
+function settle(q){const settleMs=80+Math.round(Math.random()*300);setTimeout(()=>{S.queue.shift();S.busy=false;const err=[0,0,0].map(()=>+(Math.random()*2.4-1.2).toFixed(1));const dz=err.reduce((a,b)=>a+b)/3*0.7;const a=[S.x+err[0]*.3,S.y-err[1]*.3,S.z+dz];const dev=Math.hypot(a[0]-S.x,a[1]-S.y,a[2]-S.z);const pulses=Math.round((armAngle(0,0,S.z,-90)||0)*8.8888*S.gear*-1);S.enc=S.enc.map((v,i)=>S.encBase[i]+Math.round(pulses*5.12+err[i]*5));rx({event:'done',id:q.id,x:S.x,y:S.y,z:S.z,q:S.queue.length,fb:'driver',err,settle_ms:settleMs});verifyUI(a,err,settleMs,dev);if(q.cyc===5){S.cycles++;$('stCyc').textContent=S.cycles;S.cycleStep=-1;toast('Цикл захвата завершён','ok')}render();pump()},settleMs)}
+function verifyUI(a,err,ms,dev){$('vA').textContent=`${a[0].toFixed(1)} · ${a[1].toFixed(1)} · ${a[2].toFixed(1)}`;$('vS').textContent=ms+' мс';$('devBig').innerHTML=dev.toFixed(2)+'<small>мм</small>';const bad=err.some(e=>Math.abs(e)>4);$('devState').className='state '+(bad?'crit':'ok');$('devState').textContent=bad?'ошибка позиционирования':'в допуске';$('pVerify').className='pill '+(bad?'crit':'ok');$('pVer').textContent=dev.toFixed(1)+' мм '+(bad?'⚠':'✓');document.querySelectorAll('#bars .bar').forEach((b,i)=>{const e=err[i],w=Math.min(50,Math.abs(e)/10*50);const bar=b.querySelector('b');bar.style.left=(e<0?50-w:50)+'%';bar.style.width=w+'%';bar.style.background=Math.abs(e)>4?'var(--crit)':'var(--ok)';b.querySelector('.val').textContent=(e>=0?'+':'')+e.toFixed(1)});if(bad){log('er','! POSITION_ERROR: мотор отстал больше 4 импульсов');toast('Ошибка позиционирования — смотри «Контроль по энкодерам»','crit')}}
+function jog(dx,dy){moveTo(S.x+dx*S.step,S.y+dy*S.step,S.z,`nudge ${dx?'X'+(dx>0?'+':'−'):''}${dy?'Y'+(dy>0?'+':'−'):''} ${S.step}`)}
+function jogZ(s){moveTo(S.x,S.y,S.z+s*S.step,`nudge Z ${s>0?'↓':'↑'} ${S.step}`)}
+function home(){moveTo(0,0,700,'home')}
+function moveAbs(){moveTo(+$('ax').value,+$('ay').value,+$('az').value,`move ${$('ax').value},${$('ay').value},${$('az').value}`)}
+function grip(){S.grip=!S.grip;tx({type:'grip',close:S.grip});rx({status:'grip_ok',angle:S.grip?30:90});render()}
+function vac(){S.vac=!S.vac;tx({type:'vacuum',on:S.vac});rx({status:'vacuum',on:S.vac});render()}
+function stop(){tx({type:'stop'});S.queue=[];S.busy=false;S.synced=false;S.vac=false;S.mode='off';S.cycleStep=-1;document.querySelectorAll('#seg button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.m==='off'));rx({status:'stopped'});log('wa','• СТОП: очередь очищена, авто-режим выключен');toast('СТОП: очередь очищена, моторы остановлены, авто-режим выключен. Нужен SetPos.','crit');render()}
+
+/* калибровка */
+function stepState(i){[...$('steps').children].forEach((s,k)=>{s.classList.toggle('done',k<i);s.classList.toggle('now',k===i);s.classList.toggle('lock',k>i)})}
+function dirTest(m){tx({type:'raw',motor:m,steps:80,rel:true});setTimeout(()=>rx({event:'done',fb:'driver'}),100);toast(`Мотор ${m}: +80 импульсов — куда пошло плечо?`)}
+function dirAns(m,a){if(a==='up'){S.dirs[m-1]*=-1;tx({type:'config',dir:S.dirs});rx({status:'config_ok',dir:S.dirs,synced:false});toast(`Мотор ${m}: знак перевёрнут → ${S.dirs[m-1]>0?'+1':'−1'}`,'ok')}else toast(`Мотор ${m}: направление верное`,'ok');S.dirAns[m]=true;$('dir'+m).querySelector('.sign').textContent=S.dirs[m-1]>0?'+1':'−1';[...$('signs').children].forEach((b,i)=>{b.setAttribute('aria-pressed',S.dirs[i]<0);b.firstChild.textContent=S.dirs[i]>0?'+1':'−1'});if(S.dirAns[1]&&S.dirAns[2]&&S.dirAns[3]){stepState(1);$('capTop').disabled=false;toast('Направления проверены — теперь верх','ok')}}
+function calJog(s){const n=S.calStep;tx({type:'raw',motor:0,steps:s*n,rel:true});S.enc=S.enc.map(v=>v-s*Math.round(n*5.12));S.synced=false;const a=(armAngle(0,0,S.z,-90)||9.57)+s*n/(8.8888*S.gear);const z=zFromAngle(a);if(z)S.z=z;setTimeout(()=>{rx({event:'done',fb:'driver',enc:S.enc});render()},120);render()}
+function zFromAngle(a){let lo=200,hi=1400;for(let i=0;i<50;i++){const m=(lo+hi)/2,am=armAngle(0,0,m,-90);if(am==null)return null;if(am<a)lo=m;else hi=m}return (lo+hi)/2}
+function capture(w){S.cap[w]=[...S.enc];const txt=`энкодер ${S.enc.join(' · ')}`;if(w==='top'){$('capT').textContent=txt;$('capBot').disabled=false;stepState(2)}else{$('capB').textContent=txt;stepState(3);$('applyCal').disabled=false}toast((w==='top'?'Верх':'Низ')+' запомнен','ok');calPreview()}
+function resetCal(){S.cap={};S.dirAns={};$('capT').textContent=$('capB').textContent='— не запомнен —';$('capTop').disabled=true;$('capBot').disabled=true;$('applyCal').disabled=true;stepState(0);$('calOut').textContent='Отметь направления, запомни верх и низ, введи расстояние — здесь появятся редуктор, зона Z, дом и текущая высота.';['lTop','lHome','lBot'].forEach(i=>$(i).setAttribute('opacity','.3'))}
+function calc(){const d=+$('dist').value;if(!(d>5)||!S.cap.top||!S.cap.bot)return null;const dTicks=Math.abs(S.cap.bot[0]-S.cap.top[0]);if(dTicks<10)return{err:'энкодеры в двух точках почти одинаковые — валы не двигались'};const za=+$('zabs').value;const zb=za>0?za:700+d/2,zt=zb-d;const at=armAngle(0,0,zt,-90),ab=armAngle(0,0,zb,-90);if(at==null||ab==null)return{err:'кинематика не решается для этих высот'};const gear=(dTicks/45.511)/(ab-at);return{gear:+gear.toFixed(3),zt,zb,at,ab,zmin:Math.round(zt+3),zmax:Math.round(zb-3),home:Math.round((zt+zb)/2)}}
+function calPreview(){const r=calc();if(!r)return;if(r.err){$('calOut').textContent='⚠ '+r.err;return}$('calOut').innerHTML=`редуктор      <b>1 : ${r.gear}</b>\nверх          z = ${r.zt.toFixed(1)}   угол ${r.at.toFixed(1)}°\nниз           z = ${r.zb.toFixed(1)}   угол ${r.ab.toFixed(1)}°\nдом           z = ${r.home}\nзона Z        <b>${r.zmin} … ${r.zmax}</b>   (упор −3 мм)\n\nпредпросмотр · ещё не отправлено`;const lz=z=>10+210*(z-Math.min(LIM.zmin,r.zt-20))/(Math.max(LIM.zmax,r.zb+20)-Math.min(LIM.zmin,r.zt-20));[['lTop',r.zt,'верх '+r.zt.toFixed(0)],['lHome',r.home,'дом '+r.home],['lBot',r.zb,'низ '+r.zb.toFixed(0)]].forEach(([id,z,t])=>{const g=$(id);g.setAttribute('opacity','1');g.querySelector('line').setAttribute('y1',lz(z));g.querySelector('line').setAttribute('y2',lz(z));g.querySelector('text').setAttribute('y',lz(z)+4);g.querySelector('text').textContent=t});stepState(4)}
+function applyCal(){const r=calc();if(!r){toast('Введи расстояние верх→низ по линейке','warn');$('dist').focus();stepState(3);return}if(r.err){toast(r.err,'crit');return}S.gear=r.gear;LIM.zmin=r.zmin;LIM.zmax=r.zmax;$('gearIn').value=r.gear.toFixed(3);$('gearState').className='state ok';$('gearState').textContent='по калибровке';$('spd').textContent=(8.8888*r.gear).toFixed(2);$('wzmin').value=r.zmin;$('wzmax').value=r.zmax;wsPreview();tx({type:'limits',zmin:r.zmin,zmax:r.zmax,zhome:r.home,gear:r.gear,save:true});rx({status:'limits_ok',zmin:r.zmin,zmax:r.zmax,gear:r.gear,saved:true,synced:false});S.z=r.zb;tx({type:'setpos',x:0,y:0,z:r.zb});rx({status:'position_synced',x:0,y:0,z:r.zb});S.synced=true;S.encBase=[...S.enc];stepState(5);$('calOut').innerHTML=$('calOut').innerHTML.replace('предпросмотр · ещё не отправлено','<b>записано в плату · SetPos на z='+r.zb.toFixed(0)+'</b>');toast(`Калибровка применена: редуктор 1:${r.gear}, зона Z ${r.zmin}…${r.zmax}`,'ok');render()}
+function quick(){const c=+$('qc').value,m=+$('qm').value;if(!(c>0&&m>0)){toast('Обе величины больше нуля','warn');return}const g=+(S.gear*c/m).toFixed(3);$('qr').textContent=`1:${S.gear} × ${c} ÷ ${m} = редуктор 1:${g}`;S.gear=g;$('gearIn').value=g.toFixed(3);$('gearState').className='state ok';$('gearState').textContent='по одному ходу';$('spd').textContent=(8.8888*g).toFixed(2);tx({type:'config',gear:g,save:true});rx({status:'config_ok',gear:g});S.synced=false;toast(`Редуктор 1:${g} записан · нужен SetPos, потом тот же шаг → линейка`,'ok');render()}
+
+/* зрение: конвейер с печеньем */
+const cookies=[{id:1,t:.15,y:200,c:.93},{id:2,t:.55,y:270,c:.84},{id:3,t:.85,y:330,c:.41}];cookies.maxId=3;
+function cvToggle(){S.cvOn=!S.cvOn;$('cvBtn').textContent=S.cvOn?'■ Стоп зрения':'▶ Старт зрения';$('cvOff').hidden=S.cvOn;$('hud').style.display=S.cvOn?'':'none';if(!S.cvOn&&S.mode!=='off'){S.mode='off';[...$('seg').children].forEach(b=>b.setAttribute('aria-pressed',b.dataset.m==='off'));toast('Зрение выключено — авто-режим тоже','warn');render()}}
+function pickCheck(){const ok=+$('zPick').value>+$('zApp').value;$('pickHint').className='hint'+(ok?'':' crit');$('pickHint').textContent=ok?'Z захвата больше Z подлёта (меньше Z = выше). Проверяется до отправки.':'Z захвата должен быть БОЛЬШЕ Z подлёта: в этой прошивке больше Z = ниже.'}
+function drawVision(){if(S.cvOn){const cv=$('cv'),g=cv.getContext('2d');g.fillStyle='#1c1e26';g.fillRect(0,0,640,480);g.fillStyle='#343844';g.fillRect(0,150,640,190);g.strokeStyle='#464b58';g.lineWidth=1;for(let x=0;x<640;x+=60){const o=(performance.now()/40)%60;g.beginPath();g.moveTo(x+o,150);g.lineTo(x+o,340);g.stroke()}
+  const rows=[];cookies.forEach(k=>{k.t+=.0011;if(k.t>1.05){k.t=-.08;k.id=++cookies.maxId;S.tot++;$('stDet').textContent=S.tot}const x=k.t*640,y=k.y;g.fillStyle='#c4946a';g.beginPath();g.arc(x,y,32,0,7);g.fill();g.strokeStyle='#8f6444';g.stroke();g.fillStyle='#5a3c2c';for(let i=0;i<6;i++){g.beginPath();g.arc(x+15*Math.cos(i*1.05+k.t*3),y+15*Math.sin(i*1.05+k.t*3),3,0,7);g.fill()}
+    const good=k.c>=.5;g.strokeStyle=good?'#5ee0a0':'#7a8590';g.lineWidth=2;g.strokeRect(x-36,y-36,72,72);g.fillStyle=g.strokeStyle;g.font='13px IBM Plex Mono';g.fillText('ID:'+k.id+(good?'':' низк.conf'),x-36,y-42);const xm=((x-320)*0.75).toFixed(0),ym=((240-y)*0.75).toFixed(0);g.fillStyle='#d0d6dd';g.fillText(`(${xm}, ${ym}) mm`,x-36,y+52);rows.push({id:k.id,x:xm,y:ym,v:82,c:k.c,good:good&&Math.abs(xm)<=300&&Math.abs(ym)<=300})});
+  $('tot').textContent=S.tot;$('inf').textContent=rows.length;$('detN').textContent=rows.length;$('detRows').innerHTML=rows.map(r=>`<tr class="${r.good?'':'out'}"><td>${r.id}</td><td>${r.x}</td><td>${r.y}</td><td>${r.v}</td><td>${r.c.toFixed(2)}</td><td class="act"><button class="btn ghost sm" data-act="moveTo(${r.x},${r.y},620,'к печенью ${r.id}')">ехать</button> <button class="btn ghost sm" data-act="pick(${r.id},${r.x},${r.y})">захватить</button></td></tr>`).join('');
+  $('dets').innerHTML=rows.map(r=>`<circle cx="${r.x}" cy="${-r.y}" r="12" fill="var(--ok)" opacity="${r.good?.8:.3}"/>`).join('');
+  const best=rows.find(r=>r.good);if(best&&!S.busy&&!S.queue.length&&Math.random()<.02){if(S.mode==='move')moveTo(+best.x,+best.y,620,'авто → печенье '+best.id);if(S.mode==='pick')pick(best.id,+best.x,+best.y)}}
+  requestAnimationFrame(drawVision)}
+function pick(id,x,y){if(!S.synced){toast('Нужен SetPos','warn');return}const zp=+$('zPick').value,za=+$('zApp').value;if(zp<=za){toast('Z захвата должен быть больше Z подлёта','crit');return}const ok=check(x,y,zp);if(ok){toast('Захват не отправлен: '+ok,'crit');return}tx({type:'pick',x,y,z:zp,zsafe:za,dropx:0,dropy:100,id:++moveTo.n});[[x,y,za,'подлёт',0],[x,y,zp,'опускание',1],[x,y,zp,'захват',2],[x,y,za,'подъём',3],[0,100,za,'перенос',4],[0,100,za,'сброс',5]].forEach(([a,b,c,t,i])=>S.queue.push({id:moveTo.n,text:`pick ${id}: ${t}`,x:a,y:b,z:c,cyc:i}));rx({status:'pick_queued',id:moveTo.n,q:S.queue.length});render();pump()}
+
+/* настройки */
+function wsPreview(){const x=+$('wx').value||350,y=+$('wy').value||350;$('miniBox').setAttribute('x',-x);$('miniBox').setAttribute('y',-y);$('miniBox').setAttribute('width',2*x);$('miniBox').setAttribute('height',2*y);$('miniT').textContent=`±${x}/${y} · Z ${$('wzmin').value}…${$('wzmax').value}`}
+function wsApply(save){const x=+$('wx').value,y=+$('wy').value,zn=+$('wzmin').value,zx=+$('wzmax').value;if(zn>=zx){toast('Z мин должен быть меньше Z макс (меньше Z = выше)','crit');return}LIM.x=x;LIM.y=y;LIM.zmin=zn;LIM.zmax=zx;S.synced=false;tx({type:'limits',xlim:x,ylim:y,zmin:zn,zmax:zx,zhome:+$('wh').value,save});rx({status:'limits_ok',xlim:x,ylim:y,zmin:zn,zmax:zx,saved:save,synced:false});$('wsSaved').className='state '+(save?'ok':'warn');$('wsSaved').textContent=save?'в памяти платы':'только в ОЗУ';toast(save?'Границы записаны в память платы · нужен SetPos':'Границы применены до перезагрузки · нужен SetPos',save?'ok':'warn');render()}
+function wsMax(){$('wx').value=350;$('wy').value=350;$('wzmin').value=450;$('wzmax').value=1000;$('wh').value=700;wsPreview();wsApply(true)}
+function drvPoll(){tx({type:'drv'});const rows=[1,2,3].map(m=>({m,enc:S.enc[m-1],err:[0,.2,-.2][m-1]}));rows.forEach(r=>rx({drv:r.m,alive:true,motion:1,protect:0,enabled:1,encoder:r.enc}));$('drvRows').innerHTML=rows.map(r=>`<tr><td>${r.m}</td><td><span class="state ok">стоит</span></td><td>нет</td><td>вкл</td><td>${r.enc}</td><td>${r.err>=0?'+':''}${r.err.toFixed(1)}</td></tr>`).join('')}
+
+/* лог */
+function quickCmd(t){$('cmdIn').value=JSON.stringify({type:t});sendCmd()}
+function sendCmd(){const v=$('cmdIn').value.trim();if(!v)return;log('tx','TX> '+v);try{const o=JSON.parse(v);if(o.type==='status')rx({status:'ok',synced:S.synced,x:S.x,y:S.y,z:S.z,q:S.queue.length,driver_fb:true});else if(o.type==='info')rx({status:'info',fw:'3.0-esp32',bus:'rs485',xlim:LIM.x,ylim:LIM.y,zmin:LIM.zmin,zmax:LIM.zmax,zhome:700,gear:S.gear,dir:S.dirs,driver_fb:true});else if(o.type==='verify')rx({status:'verify',enc:S.enc,err:[0,.2,-.2],x:S.x,y:S.y,z:S.z,ok:true});else if(o.type==='drv')drvPoll();else if(o.type==='clear'){S.queue=[];rx({status:'queue_cleared'});render()}else rx({error:'UNKNOWN_COMMAND'})}catch{rx({error:'JSON_PARSE_FAIL'});log('er','! JSON_PARSE_FAIL: '+v)}$('cmdIn').value=''}
+
+/* ───────── диспетчер действий: без inline-обработчиков (CSP артефактов их режет) ───────── */
+function clearLog(){LOG.length=0;renderLog()}
+function confInput(el){$('confV').textContent=(+el.value).toFixed(2)}
+function tolInput(el){$('tolV').textContent=el.value;$('tolD').textContent=(el.value/8.8888).toFixed(2)}
+const ACT={setpos,home,moveAbs,grip,vac,dirTest,dirAns,capture,applyCal,calJog,resetCal,quick,cvToggle,pickCheck,wsApply,wsMax,drvPoll,quickCmd,sendCmd,renderLog,calPreview,wsPreview,toast,clearLog,confInput,tolInput,moveTo,pick};
+function parseArgs(str){str=str.trim();if(!str)return[];return JSON.parse('['+str.replace(/'/g,'"')+']')}
+document.addEventListener('click',e=>{const el=e.target.closest('[data-act]');if(!el||el.disabled)return;const m=el.dataset.act.match(/^(\w+)\((.*)\)$/);if(!m)return;const fn=ACT[m[1]];if(!fn){console.warn('нет действия',m[1]);return}try{fn(...parseArgs(m[2]))}catch(err){console.error(err);toast('Ошибка макета: '+err.message,'crit')}});
+document.addEventListener('input',e=>{const el=e.target.closest('[data-in]');if(!el)return;const fn=ACT[el.dataset.in];if(fn)fn(el)});
+
+/* ───────── привязка UI ───────── */
+$('nav').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;document.querySelectorAll('#nav button').forEach(x=>x.removeAttribute('aria-current'));b.setAttribute('aria-current','page');document.querySelectorAll('.screen').forEach(s=>s.classList.toggle('on',s.id==='s-'+b.dataset.s))});
+document.addEventListener('keydown',e=>{if(e.target.tagName==='INPUT'||e.target.tagName==='SELECT')return;const m={'1':'control','2':'cal','3':'vision','4':'settings','5':'log'}[e.key];if(m){document.querySelector(`#nav [data-s="${m}"]`).click();return}if(e.key==='Escape'){stop();return}if(!$('s-control').classList.contains('on'))return;const j={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,1],ArrowDown:[0,-1]}[e.key];if(j){e.preventDefault();jog(...j)}if(e.key==='PageUp'){e.preventDefault();jogZ(-1)}if(e.key==='PageDown'){e.preventDefault();jogZ(1)}});
+$('stepChips').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;[...$('stepChips').children].forEach(x=>x.setAttribute('aria-pressed',x===b));S.step=+b.textContent});
+$('calStep').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;[...$('calStep').children].forEach(x=>x.setAttribute('aria-pressed',x===b));S.calStep=+b.textContent});
+$('modelChips').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;[...$('modelChips').children].forEach(x=>x.setAttribute('aria-pressed',x===b));toast('Модель '+b.textContent+' загружена','ok')});
+$('devChips').addEventListener('click',e=>{const b=e.target.closest('button');if(!b||b.disabled)return;[...$('devChips').children].forEach(x=>x.setAttribute('aria-pressed',x===b));$('devHud').textContent=b.textContent.replace(' · ',' ').toUpperCase();toast('Вычислитель: '+b.textContent,'ok')});
+$('pad').addEventListener('click',e=>{const b=e.target.closest('button');if(!b||b.disabled)return;if(b.dataset.j){const[dx,dy]=b.dataset.j.split(',').map(Number);jog(dx,dy)}if(b.dataset.z)jogZ(+b.dataset.z)});
+$('stopBtn').onclick=stop;
+$('seg').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;if(b.dataset.m!=='off'&&!S.synced){toast('Авто-режим: сначала SetPos','warn');return}if(b.dataset.m!=='off'&&!S.cvOn){toast('Сначала включи зрение','warn');return}[...$('seg').children].forEach(x=>x.setAttribute('aria-pressed',x===b));S.mode=b.dataset.m;log('ap','• авто-режим: '+S.mode);render()});
+$('signs').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;const i=+b.dataset.m;S.dirs[i]*=-1;b.setAttribute('aria-pressed',S.dirs[i]<0);b.firstChild.textContent=S.dirs[i]>0?'+1':'−1';$('dir'+(i+1)).querySelector('.sign').textContent=S.dirs[i]>0?'+1':'−1';tx({type:'config',dir:S.dirs});rx({status:'config_ok',dir:S.dirs,synced:false});S.synced=false;toast(`Мотор ${i+1}: знак ${S.dirs[i]>0?'+1':'−1'} · нужен SetPos`,'warn');render()});
+$('logFilter').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;[...$('logFilter').children].forEach(x=>x.setAttribute('aria-pressed',x===b));logFilter=b.textContent;renderLog()});
+$('connBtn').onclick=()=>{S.connected=!S.connected;$('connBtn').textContent=S.connected?'Отключить':'Подключить';$('connState').className='state '+(S.connected?'ok':'crit');$('connState').textContent=S.connected?'подключено':'отключено';if(S.connected){tx({type:'info'});rx({status:'info',fw:'3.0-esp32',xlim:LIM.x,ylim:LIM.y,zmin:LIM.zmin,zmax:LIM.zmax,gear:S.gear,driver_fb:true})}else{S.synced=false}render()};
+$('cmdIn').addEventListener('keydown',e=>{if(e.key==='Enter')sendCmd()});
+
+log('ap','• Подключено: /dev/cu.usbserial-0001 @ 115200');tx({type:'info'});rx({status:'info',fw:'3.0-esp32',bus:'rs485',xlim:350,ylim:350,zmin:450,zmax:1000,zhome:700,amin:-50,amax:75,gear:1,dir:[-1,1,-1],driver_fb:true});tx({type:'setpos',x:0,y:0,z:700});rx({status:'position_synced',x:0,y:0,z:700});
+verifyUI([0.1,0.1,699.9],[0,0.2,-0.2],80,0.28);drvPoll();wsPreview();render();drawVision();
+document.querySelector('.mock').textContent='макет v4 · скрипт запущен · плата и зрение эмулируются';
+</script>

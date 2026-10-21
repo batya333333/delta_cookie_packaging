@@ -1,0 +1,33 @@
+{
+ "sources": [
+  "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_top",
+  "/Users/max/Desktop/cloude/делта-робот/delta_web/datasets/cookie_hand"
+ ],
+ "counts": {
+  "train/cookie_top": {
+   "images": 81,
+   "boxes": 244
+  },
+  "val/cookie_top": {
+   "images": 18,
+   "boxes": 61
+  },
+  "test/cookie_top": {
+   "images": 18,
+   "boxes": 89
+  },
+  "train/cookie_hand": {
+   "images": 81,
+   "boxes": 132
+  },
+  "val/cookie_hand": {
+   "images": 18,
+   "boxes": 39
+  },
+  "test/cookie_hand": {
+   "images": 18,
+   "boxes": 62
+  }
+ },
+ "excluded": []
+}

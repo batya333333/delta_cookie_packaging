@@ -1,0 +1,334 @@
+{
+ "frames": [
+  {
+   "frame": "cupcal_20261007_0956/B_010.jpg",
+   "cookies": [
+    {
+     "box": [
+      392,
+      425,
+      758,
+      632
+     ],
+     "kind": "whole",
+     "cut": false
+    },
+    {
+     "box": [
+      883,
+      428,
+      1214,
+      648
+     ],
+     "kind": "whole",
+     "cut": false
+    },
+    {
+     "box": [
+      0,
+      893,
+      372,
+      1080
+     ],
+     "kind": "whole",
+     "cut": true
+    },
+    {
+     "box": [
+      1175,
+      778,
+      1600,
+      1080
+     ],
+     "kind": "whole",
+     "cut": true
+    }
+   ]
+  },
+  {
+   "frame": "cupcal_20261007_0956/B_011.jpg",
+   "cookies": [
+    {
+     "box": [
+      85,
+      497,
+      510,
+      748
+     ],
+     "kind": "whole",
+     "cut": false
+    },
+    {
+     "box": [
+      632,
+      495,
+      990,
+      752
+     ],
+     "kind": "whole",
+     "cut": false
+    },
+    {
+     "box": [
+      858,
+      927,
+      1165,
+      1080
+     ],
+     "kind": "whole",
+     "cut": true
+    }
+   ]
+  },
+  {
+   "frame": "cupcal_20261007_0956/B_012.jpg",
+   "cookies": [
+    {
+     "box": [
+      147,
+      727,
+      672,
+      1080
+     ],
+     "kind": "whole",
+     "cut": true
+    },
+    {
+     "box": [
+      844,
+      720,
+      1317,
+      1080
+     ],
+     "kind": "whole",
+     "cut": true
+    }
+   ]
+  },
+  {
+   "frame": "cupcal_20261007_0956/B_013.jpg",
+   "cookies": [
+    {
+     "box": [
+      518,
+      602,
+      958,
+      924
+     ],
+     "kind": "whole",
+     "cut": false
+    },
+    {
+     "box": [
+      1120,
+      598,
+      1556,
+      944
+     ],
+     "kind": "whole",
+     "cut": false
+    }
+   ]
+  },
+  {
+   "frame": "cupcal_20261007_0956/B_014.jpg",
+   "cookies": [
+    {
+     "box": [
+      818,
+      498,
+      1190,
+      752
+     ],
+     "kind": "whole",
+     "cut": false
+    },
+    {
+     "box": [
+      1350,
+      498,
+      1744,
+      762
+     ],
+     "kind": "whole",
+     "cut": false
+    },
+    {
+     "box": [
+      1876,
+      998,
+      1920,
+      1080
+     ],
+     "kind": "fragment",
+     "cut": true
+    }
+   ]
+  },
+  {
+   "frame": "cupcal_20261007_0956/B_015.jpg",
+   "cookies": [
+    {
+     "box": [
+      1072,
+      420,
+      1400,
+      642
+     ],
+     "kind": "whole",
+     "cut": false
+    },
+    {
+     "box": [
+      1543,
+      413,
+      1902,
+      648
+     ],
+     "kind": "whole",
+     "cut": false
+    },
+    {
+     "box": [
+      915,
+      923,
+      1388,
+      1080
+     ],
+     "kind": "whole",
+     "cut": true
+    }
+   ]
+  },
+  {
+   "frame": "cupcal_20261007_0956/B_016.jpg",
+   "cookies": [
+    {
+     "box": [
+      1070,
+      188,
+      1442,
+      398
+     ],
+     "kind": "whole",
+     "cut": false
+    },
+    {
+     "box": [
+      1600,
+      186,
+      1920,
+      400
+     ],
+     "kind": "whole",
+     "cut": true
+    },
+    {
+     "box": [
+      892,
+      645,
+      1697,
+      1080
+     ],
+     "kind": "whole",
+     "cut": true
+    }
+   ]
+  },
+  {
+   "frame": "cupcal_20261007_0956/B_017.jpg",
+   "cookies": [
+    {
+     "box": [
+      796,
+      246,
+      1218,
+      486
+     ],
+     "kind": "whole",
+     "cut": false
+    },
+    {
+     "box": [
+      1393,
+      246,
+      1840,
+      498
+     ],
+     "kind": "whole",
+     "cut": false
+    },
+    {
+     "box": [
+      365,
+      803,
+      1052,
+      1080
+     ],
+     "kind": "whole",
+     "cut": true
+    }
+   ]
+  },
+  {
+   "frame": "cupcal_20261007_0956/B_018.jpg",
+   "cookies": [
+    {
+     "box": [
+      445,
+      338,
+      958,
+      636
+     ],
+     "kind": "whole",
+     "cut": false
+    },
+    {
+     "box": [
+      1150,
+      338,
+      1652,
+      650
+     ],
+     "kind": "whole",
+     "cut": false
+    },
+    {
+     "box": [
+      1800,
+      918,
+      1920,
+      1080
+     ],
+     "kind": "fragment",
+     "cut": true
+    }
+   ]
+  },
+  {
+   "frame": "cupcal_20261007_0956/B_019.jpg",
+   "cookies": [
+    {
+     "box": [
+      0,
+      482,
+      630,
+      882
+     ],
+     "kind": "whole",
+     "cut": true
+    },
+    {
+     "box": [
+      836,
+      480,
+      1408,
+      910
+     ],
+     "kind": "whole",
+     "cut": false
+    }
+   ]
+  }
+ ]
+}
