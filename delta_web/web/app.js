@@ -13,6 +13,7 @@ let CAL = {};
 let PICK = {};          // параметры захвата (pick_cfg)
 let AUTO = {};          // xy_limit, min_conf
 let PORTS = [];
+let telemetryConnection = 'connecting';
 const LOG = [];
 let logFilter = 'все';
 let step = 20, calStepN = 40;
@@ -98,10 +99,53 @@ function connectEvents() {
   es.addEventListener('connected', e => { const d = JSON.parse(e.data); toast(d.ok ? 'Подключено: ' + d.port : 'Порт ' + d.port + ' не открылся: закрой Serial Monitor, проверь кабель', d.ok ? 'ok' : 'crit'); if (d.ok) refreshPorts(); });
   es.addEventListener('msg', e => onBoardMsg(JSON.parse(e.data)));
   es.addEventListener('verify', e => { const d = JSON.parse(e.data); toast(d.ok ? 'Энкодеры: в допуске ✓' : 'Энкодеры: есть расхождение ⚠', d.ok ? 'ok' : 'warn'); });
-  es.onopen = () => { $('foot').textContent = 'связь с сервером есть · плата и зрение — настоящие'; $('foot').className = 'foot'; };
-  es.onerror = () => { $('foot').textContent = 'связь с сервером потеряна — переподключаюсь…'; $('foot').className = 'foot lost'; };
+  es.onopen = () => {
+    telemetryConnection = 'connecting';
+    renderSystemStatus();
+  };
+  es.onerror = () => {
+    telemetryConnection = 'offline';
+    renderSystemStatus();
+  };
+}
+function setSystemStatus(kind, text, tone = 'mute') {
+  $(kind + 'Status').dataset.tone = tone;
+  setText($(kind + 'Value'), text);
+}
+function renderSystemStatus() {
+  const online = telemetryConnection === 'online';
+  const canMove = online && ST.connected && ST.synced;
+  $('telemetryNotice').hidden = online || ST.x === undefined;
+  $('moveAbsBtn').disabled = !canMove;
+  $('moveHint').hidden = !canMove;
+  $('moveUnavailable').hidden = !!canMove;
+  if (!canMove) {
+    setText($('moveUnavailable'), !online ? 'Дождитесь связи с сервером.' :
+      !ST.connected ? 'Подключите робота или симулятор.' : 'Сначала определите положение платформы.');
+  }
+  if (!online) {
+    const lost = telemetryConnection === 'offline';
+    setSystemStatus('server', lost ? 'Нет связи' : 'Подключение', lost ? 'crit' : 'warn');
+    setSystemStatus('robot', '—');
+    setSystemStatus('vision', '—');
+    return;
+  }
+  setSystemStatus('server', 'На связи', 'ok');
+  if (ST.connecting) setSystemStatus('robot', 'Подключение', 'warn');
+  else if (!ST.connected) setSystemStatus('robot', 'Отключён');
+  else if (ST.simulated) setSystemStatus('robot', 'Симулятор', 'acc');
+  else setSystemStatus('robot', 'Плата', 'ok');
+
+  if (VIS.starting) setSystemStatus('vision', 'Запуск', 'warn');
+  else if (VIS.stopping) setSystemStatus('vision', 'Остановка', 'warn');
+  else if (VIS.error) setSystemStatus('vision', 'Ошибка', 'crit');
+  else if (VIS.stopped) setSystemStatus('vision', 'Прервано', 'warn');
+  else if (!VIS.on) setSystemStatus('vision', 'Выключено');
+  else if (VIS.demo) setSystemStatus('vision', 'Демо', 'acc');
+  else setSystemStatus('vision', 'Камеры', 'ok');
 }
 function applySnapshot(s) {
+  telemetryConnection = 'online';
   ST = s.state; VIS = s.vision; CAL = s.cal; PICK = s.pick; AUTO = s.auto; PORTS = s.ports;
   LOG.length = 0; (s.log || []).forEach(l => LOG.push(l)); errCount = (s.errors || []).length;
   renderPorts(); renderState(); renderVision(); renderCal(); renderDrivers(s.drivers || {}); renderLog(); renderErrs();
@@ -121,20 +165,23 @@ function fmtPos(x, y, z) { return `${(+x).toFixed(1)} · ${(+y).toFixed(1)} · $
 function renderState() {
   const st = ST; if (!st || st.x === undefined) return;
   const conn = st.connected;
+  renderSystemStatus();
   // подключение
   $('connState').className = 'state ' + (conn ? 'ok' : st.connecting ? 'warn' : 'mute');
   $('connState').textContent = st.connecting ? 'подключаю…' : conn ? (st.simulated ? 'симулятор' : 'подключено') : 'не подключено';
   $('fwState').hidden = !(conn && st.firmware); $('fwState').textContent = 'fw ' + st.firmware;
   $('connBtn').textContent = conn ? 'Отключить' : 'Подключить'; $('connBtn').disabled = !!st.connecting;
-  // верхняя полоса
-  $('pSync').className = 'pill ' + (!conn ? '' : st.synced ? 'ok' : 'warn');
+  $('simChk').disabled = !!(conn || st.connecting);
+  if (conn) $('simChk').checked = !!st.simulated;
+  // телеметрия
   const ph = (st.pose || {}).phase;
+  $('pSync').className = 'pill ' + (!conn ? '' : st.synced && ph !== 'suspect' ? 'ok' : 'warn');
   $('pSyncV').textContent = !conn ? '—' : st.synced ? (ph === 'suspect' ? 'под сомнением' : 'есть')
     : {checking: 'определяю…', need_cal: 'мини-калибровка', released: 'моторы отпущены', calibration: 'калибровка'}[ph] || 'нет';
-  $('pPosP').className = 'pill ' + (st.moving ? 'acc' : conn ? 'ok' : '');
+  $('pPosP').className = 'pill position ' + (st.moving ? 'acc' : conn ? 'ok' : '');
   $('pPos').textContent = conn ? fmtPos(st.x, st.y, st.z) : '—';
   $('pQ').textContent = st.queue; $('pQueue').className = 'pill ' + (st.queue ? 'acc' : '');
-  $('pModeV').textContent = {off: 'ручной', move: 'ехать к печенью', pick: 'захват'}[st.auto_mode] || 'ручной';
+  $('pModeV').textContent = {off: 'Ручной', move: 'К печенью', pick: 'Захват'}[st.auto_mode] || 'Ручной';
   $('pMode').className = 'pill ' + (st.auto_mode && st.auto_mode !== 'off' ? 'acc' : '');
   renderIdle(st.idle);
   renderClean(st.clean, conn && st.synced);
@@ -143,7 +190,7 @@ function renderState() {
     // подпись — только про то, что происходит сейчас: старое «Поза определена» после новой потери вводило бы в заблуждение
     const live = ['checking', 'need_cal', 'released', 'lost', 'calibration'].includes(ph);
     const pm = live ? (st.pose || {}).msg : '';
-    setText($('blockerText'), pm || 'Плата не знает, где схват — координатные движения отклоняются. Пульт определяет позу сам: энкодеры, метки в камере A, дальномер.');
+    setText($('blockerText'), pm || 'Положение платформы неизвестно. Определите позу, чтобы продолжить движение.');
     $('blocker').classList.toggle('cal', ph === 'need_cal');
     $('poseCal').hidden = !(ph === 'need_cal' || ph === 'released');
     $('poseAutoBtn').disabled = ph === 'checking' || !!st.moving;
@@ -332,6 +379,7 @@ function fillCamSelects() {
 }
 function renderVision() {
   const v = VIS; if (!v) return;
+  renderSystemStatus();
   const on = !!v.on;
   $('cvBtn').textContent = v.starting ? '… загрузка модели' : on ? '■ Стоп зрения' : '▶ Старт зрения'; $('cvBtn').disabled = !!v.starting;
   const cams = v.cams || [];
@@ -633,7 +681,16 @@ const A = {
   },
   async poseAuto() { setposForce = null; await api('pose_auto'); },
   async poseLift() { setposForce = null; await api('pose_lift'); toast('Поднимаю, пока камера A не увидит метки платформы…', ''); },
-  async moveAbs() { const x = +$('ax').value, y = +$('ay').value, z = +$('az').value; await api('move', {x, y, z}); target = [x, y]; $('moveHint').textContent = `Отправлено move ${x}, ${y}, ${z}`; },
+  async moveAbs() {
+    const x = +$('ax').value, y = +$('ay').value, z = +$('az').value;
+    const result = await api('move', {x, y, z});
+    if (result.id == null) {
+      toast('Не удалось передать команду движения плате', 'crit');
+      return;
+    }
+    target = [x, y];
+    $('moveHint').textContent = `Команда передана. Цель X ${x}, Y ${y}, Z ${z} мм.`;
+  },
   async home() { await api('home'); target = [0, 0]; },
   async grip() { await api('grip', {close: !gripClosed}); gripClosed = !gripClosed; renderState(); },
   async gripAngle() { await api('grip', {angle: $('gripAngle').value}); },
@@ -788,7 +845,17 @@ document.addEventListener('change', e => {
   if (e.target === $('vacLowChk')) A.vacPolarity().catch(() => {});
   if (['idleChk', 'idleMin', 'idleX', 'idleY'].includes(e.target.id)) A.idleApply().catch(() => {});
 });
-$('nav').addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; document.querySelectorAll('#nav button').forEach(x => x.removeAttribute('aria-current')); b.setAttribute('aria-current', 'page'); document.querySelectorAll('.screen').forEach(s => s.classList.toggle('on', s.id === 's-' + b.dataset.s)); renderVision(); });
+$('nav').addEventListener('click', e => {
+  const button = e.target.closest('button[data-s]');
+  if (!button || button.hasAttribute('aria-current')) return;
+  const section = $('s-' + button.dataset.s);
+  $('nav').querySelector('[aria-current]').removeAttribute('aria-current');
+  button.setAttribute('aria-current', 'page');
+  document.querySelectorAll('.screen').forEach(screen => screen.classList.toggle('on', screen === section));
+  setText($('pageTitle'), section.dataset.title);
+  window.scrollTo(0, 0);
+  renderVision();
+});
 document.addEventListener('visibilitychange', () => renderVision());
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') { e.preventDefault(); A.stop(); return; }      // СТОП работает из любого поля
@@ -848,5 +915,6 @@ document.querySelectorAll('#videos img').forEach(img => img.addEventListener('cl
   }).catch(() => {}).finally(() => { aimBusy = false; });
 }));
 
+$('connPanel').open = window.matchMedia('(min-width: 961px)').matches;
 connectEvents();
 A.listCameras(false).catch(() => {});

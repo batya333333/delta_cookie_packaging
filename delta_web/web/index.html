@@ -2,49 +2,89 @@
 <html lang="ru">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>RoboCookie Control</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%234cc2d1'/%3E%3Ctext x='16' y='23' text-anchor='middle' font-size='20' font-family='monospace' fill='%230b1a1d'%3EΔ%3C/text%3E%3C/svg%3E">
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231c3d6b'/%3E%3Ctext x='16' y='23' text-anchor='middle' font-size='20' font-family='monospace' fill='%23c7deff'%3EΔ%3C/text%3E%3C/svg%3E">
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
 <div class="app">
-  <aside class="rail">
-    <div class="brand"><div class="mark">Δ</div><div><b>RoboCookie</b><small>Control · ESP32 · RS485</small></div></div>
-    <nav class="nav" id="nav">
-      <button data-s="control" aria-current="page">Управление <span class="k">1</span></button>
-      <button data-s="cal">Калибровка <span class="k">2</span></button>
-      <button data-s="vision">Зрение <span class="k">3</span></button>
-      <button data-s="settings">Настройки <span class="k">4</span></button>
-      <button data-s="log">Лог <span class="badge" id="errBadge" hidden>0</span><span class="k">5</span></button>
-    </nav>
-    <div class="spacer"></div>
-    <div class="conn">
-      <select id="portSel" title="Порт платы"></select>
-      <label class="toggle"><input type="checkbox" id="simChk"><i></i>симулятор без платы</label>
-      <div class="row"><span class="state mute" id="connState">не подключено</span><span class="state acc" id="fwState" hidden></span></div>
-      <button class="btn primary" id="connBtn" data-act="toggleConnect()">Подключить</button>
-    </div>
-  </aside>
-
   <header class="topbar">
-    <span class="pill" id="pSync"><span class="dot"></span>Синхронизация <b id="pSyncV">—</b></span>
-    <span class="pill" id="pPosP"><span class="dot"></span>Позиция <b class="num" id="pPos">—</b></span>
-    <span class="pill" id="pQueue"><span class="dot"></span>Очередь <b class="num" id="pQ">0</b></span>
-    <span class="pill" id="pVerify"><span class="dot"></span>Энкодеры <b id="pVer">—</b></span>
-    <span class="pill" id="pMode"><span class="dot"></span>Режим <b id="pModeV">ручной</b></span>
-    <span class="pill warn idle" id="pIdle" hidden data-act="idleSnooze()" title="Простой: по нулю платформа уедет на стоянку и моторы отключатся. Нажми — отложить"><span class="dot"></span><span id="pIdleT">Моторы выкл. через</span> <b class="num" id="pIdleV">—</b></span>
-    <span class="grow"></span>
-    <button class="stop" id="stopBtn" title="Esc" data-act="stop()">■ СТОП</button>
+    <div class="system-statuses" role="group" aria-label="Состояние системы">
+      <div class="system-status" id="serverStatus" data-tone="warn" role="status">
+        <span class="signal" aria-hidden="true"></span>
+        <span class="status-label">Сервер</span>
+        <strong id="serverValue">Подключение</strong>
+      </div>
+      <div class="system-status" id="robotStatus" data-tone="mute">
+        <span class="signal" aria-hidden="true"></span>
+        <span class="status-label">Робот</span>
+        <strong id="robotValue">—</strong>
+      </div>
+      <div class="system-status" id="visionStatus" data-tone="mute">
+        <span class="signal" aria-hidden="true"></span>
+        <span class="status-label">Зрение</span>
+        <strong id="visionValue">—</strong>
+      </div>
+    </div>
+    <button class="stop" id="stopBtn" title="Остановить робота (Esc)" aria-keyshortcuts="Escape" data-act="stop()">
+      <span class="stop-mark" aria-hidden="true"></span>СТОП
+    </button>
+    <button class="pill warn idle" id="pIdle" hidden data-act="idleSnooze()" title="Отложить парковку и отключение моторов">
+      <span class="dot" aria-hidden="true"></span><span id="pIdleT">Моторы выкл. через</span> <b class="num" id="pIdleV">—</b>
+    </button>
   </header>
 
+  <aside class="rail">
+    <div class="brand"><div class="mark" aria-hidden="true">Δ</div><div><b>RoboCookie</b><small>Пульт дельта-робота</small></div></div>
+    <nav class="nav" id="nav" aria-label="Разделы пульта">
+      <button data-s="control" aria-controls="s-control" aria-current="page" aria-keyshortcuts="1">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v18M3 12h18"/><circle cx="12" cy="12" r="6"/></svg>
+        <span>Управление</span><kbd aria-hidden="true">1</kbd>
+      </button>
+      <button data-s="cal" aria-controls="s-cal" aria-keyshortcuts="2">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20 20 4v16H4Zm7 0 9-9M9 15l2 2m3-7 2 2"/></svg>
+        <span>Калибровка</span><kbd aria-hidden="true">2</kbd>
+      </button>
+      <button data-s="vision" aria-controls="s-vision" aria-keyshortcuts="3">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12s3-6 9-6 9 6 9 6-3 6-9 6-9-6-9-6Z"/><circle cx="12" cy="12" r="2.5"/></svg>
+        <span>Зрение</span><kbd aria-hidden="true">3</kbd>
+      </button>
+      <button data-s="settings" aria-controls="s-settings" aria-keyshortcuts="4">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5v3m0 4v7m7-14v7m0 4v3m7-14v3m0 4v7M2.5 10h5m2 4h5m2-4h5"/></svg>
+        <span>Настройки</span><kbd aria-hidden="true">4</kbd>
+      </button>
+      <button data-s="log" aria-controls="s-log" aria-keyshortcuts="5">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4h12v16H6zM9 8h6m-6 4h6m-6 4h4"/></svg>
+        <span>Журнал</span><span class="badge" id="errBadge" hidden>0</span><kbd aria-hidden="true">5</kbd>
+      </button>
+    </nav>
+    <details class="conn" id="connPanel">
+      <summary>Подключение</summary>
+      <div class="conn-fields">
+        <label class="field">Порт платы<select id="portSel"></select></label>
+        <label class="toggle"><input type="checkbox" id="simChk"><i aria-hidden="true"></i>Симулятор</label>
+        <div class="row"><span class="state mute" id="connState">не подключено</span><span class="state acc" id="fwState" hidden></span></div>
+        <button class="btn primary" id="connBtn" data-act="toggleConnect()">Подключить</button>
+      </div>
+    </details>
+  </aside>
+
   <main class="main">
+    <h1 class="page-title" id="pageTitle">Управление роботом</h1>
+    <div class="telemetry" role="group" aria-label="Телеметрия робота">
+      <span class="pill position" id="pPosP"><span class="dot" aria-hidden="true"></span><span>Позиция X / Y / Z, мм</span><b class="num" id="pPos">—</b></span>
+      <span class="pill" id="pSync"><span class="dot" aria-hidden="true"></span><span>Синхронизация</span><b id="pSyncV">—</b></span>
+      <span class="pill" id="pQueue"><span class="dot" aria-hidden="true"></span><span>Очередь</span><b class="num" id="pQ">0</b></span>
+      <span class="pill" id="pVerify"><span class="dot" aria-hidden="true"></span><span>Энкодеры</span><b id="pVer">—</b></span>
+      <span class="pill" id="pMode"><span class="dot" aria-hidden="true"></span><span>Режим</span><b id="pModeV">Ручной</b></span>
+    </div>
+    <p class="telemetry-notice" id="telemetryNotice" hidden>Показаны последние полученные данные.</p>
 
     <!-- ═══ УПРАВЛЕНИЕ ═══ -->
-    <section class="screen on" id="s-control">
+    <section class="screen on" id="s-control" data-title="Управление роботом">
       <div class="blocker" id="blocker" hidden>
-        <span id="blockerText">Плата не знает, где схват — координатные движения отклоняются. Пульт определяет позу сам: энкодеры, метки в камере A, дальномер.</span>
+        <span id="blockerText">Положение платформы неизвестно. Определите позу, чтобы продолжить движение.</span>
         <button class="btn primary" data-act="poseAuto()" id="poseAutoBtn" title="Углы плеч по энкодерам, сверка с метками платформы в камере A и с дальномером — ничего не двигается. Пульт делает это сам после запуска, упора, СТОП и включения моторов">Определить позу</button>
         <span class="blocker-cal" id="poseCal" hidden><button class="btn primary" data-act="poseLift()" title="Сырой ход только вверх, кусками по дальномеру, пока камера A не увидит хотя бы две метки платформы — потом поза определится сама (не выше 20 см)">Поднять и найти</button><button class="btn" data-act="enableMotors(false)" title="Платформа перестанет держаться — придерживай">Отпустить моторы</button><button class="btn" data-act="enableMotors(true)" title="Поставил платформу над коробкой в кадр камеры A — включить, и поза определится сама">Включить моторы</button></span>
         <button class="btn" data-act="lift(30)" title="Сырой ход вверх, пока просвет не вырастет на 30 мм — синхронизация не нужна. Когда платформа висит слишком низко и метки не видны">▲ Поднять</button>
@@ -56,12 +96,15 @@
           <button class="btn" data-act="levelSetpos()" title="Все три плеча выставлены горизонтально (уровень на плечо) — модель сама посчитает высоту">Плечи горизонтальны → SetPos</button>
         </details>
       </div>
-      <div class="grid g3" style="margin-top:12px">
-        <div class="card">
-          <h2>Рабочая область</h2>
+      <div class="control-layout">
+        <div class="card workspace-card">
+          <div class="workspace-head"><h2>Рабочая область</h2><span class="map-unit">X / Y / Z</span></div>
           <div class="map">
             <svg viewBox="-380 -380 760 760" id="map" aria-label="Вид сверху: рабочая зона X/Y">
-              <defs><pattern id="gr" width="50" height="50" patternUnits="userSpaceOnUse"><path d="M50 0H0V50" fill="none" stroke="var(--line)" stroke-width="1"/></pattern></defs>
+              <defs>
+                <pattern id="minorGrid" width="25" height="25" patternUnits="userSpaceOnUse"><path d="M25 0H0V25" fill="none" stroke="var(--line)" stroke-opacity=".45" stroke-width="1"/></pattern>
+                <pattern id="gr" width="100" height="100" patternUnits="userSpaceOnUse"><rect width="100" height="100" fill="url(#minorGrid)"/><path d="M100 0H0V100" fill="none" stroke="var(--line-strong)" stroke-width="1.5"/></pattern>
+              </defs>
               <rect x="-380" y="-380" width="760" height="760" fill="url(#gr)"/>
               <rect id="box" x="-350" y="-350" width="700" height="700" fill="var(--accent-soft)" stroke="var(--accent)" stroke-opacity=".5" stroke-dasharray="6 6"/>
               <rect id="dropZone" x="-40" y="-140" width="80" height="80" fill="var(--warn-soft)" stroke="var(--warn)" rx="6"/>
@@ -79,34 +122,43 @@
               <rect id="zfill" x="26" y="20" width="12" height="0" rx="6" fill="var(--accent-soft)"/>
               <text x="32" y="12" text-anchor="middle" font-size="10" fill="var(--muted)" font-family="IBM Plex Mono" id="zminT">450</text>
               <text x="32" y="375" text-anchor="middle" font-size="10" fill="var(--muted)" font-family="IBM Plex Mono" id="zmaxT">1000</text>
-              <line id="zhome" x1="18" x2="46" y1="0" y2="0" stroke="var(--muted)"/><text id="zhomeT" x="48" y="0" font-size="9" fill="var(--muted)" font-family="IBM Plex Mono">дом</text>
-              <line id="zpick" x1="18" x2="46" y1="0" y2="0" stroke="var(--warn)"/><text id="zpickT" x="48" y="0" font-size="9" fill="var(--warn)" font-family="IBM Plex Mono">захв</text>
+              <line id="zhome" x1="20" x2="43" y1="0" y2="0" stroke="var(--muted)"/><text id="zhomeT" x="18" y="0" text-anchor="end" font-size="8" fill="var(--muted)">дом</text>
+              <line id="zpick" x1="22" x2="44" y1="0" y2="0" stroke="var(--warn)"/><text id="zpickT" x="45" y="0" font-size="8" fill="var(--warn)">захв</text>
               <circle id="zcur" cx="32" cy="0" r="8" fill="var(--accent)"/>
             </svg>
           </div>
-          <div class="legend"><span><i style="background:var(--accent)"></i>схват (задание)</span><span><i style="background:var(--ok)"></i>факт по энкодерам</span><span><i style="background:var(--warn)"></i>зона сброса</span><span><i style="background:var(--ok);opacity:.5"></i>печенье в кадре</span></div>
-          <div class="hint">Пунктир — коробка границ; настоящий предел — углы плеч, плата проверяет каждую точку. Меньше Z = выше.</div>
+          <div class="legend"><span><i class="legend-target"></i>Задание</span><span><i class="legend-position"></i>Факт по энкодерам</span><span><i class="legend-drop"></i>Зона сброса</span><span><i class="legend-cookie"></i>Печенье</span></div>
+          <div class="hint">Пунктир показывает границы X/Y. Чем меньше Z, тем выше платформа.</div>
         </div>
 
-        <div class="card">
-          <h2>Движение <span class="hint" style="margin-left:auto"><kbd>←↑↓→</kbd> X/Y &nbsp;<kbd>PgUp</kbd><kbd>PgDn</kbd> Z</span></h2>
-          <div class="row"><span style="color:var(--muted);font-size:12.5px">Шаг, мм</span>
+        <div class="card motion-card">
+          <h2>Движение</h2>
+          <div class="row motion-step"><span>Шаг, мм</span>
             <div class="chips" id="stepChips"><button>5</button><button>10</button><button aria-pressed="true">20</button><button>50</button><button>100</button></div>
           </div>
-          <div class="pad" id="pad">
-            <button class="btn" data-j="-1,1">↖</button><button class="btn" data-j="0,1">Y+</button><button class="btn" data-j="1,1">↗</button><span></span><button class="btn z" data-z="-1">Z ↑</button>
-            <button class="btn" data-j="-1,0">X−</button><button class="btn home" data-act="home()">дом</button><button class="btn" data-j="1,0">X+</button><span></span><button class="btn z" data-z="1">Z ↓</button>
-            <button class="btn" data-j="-1,-1">↙</button><button class="btn" data-j="0,-1">Y−</button><button class="btn" data-j="1,-1">↘</button>
+          <div class="pad" id="pad" role="group" aria-label="Пошаговое перемещение">
+            <button class="btn" data-j="-1,1" aria-label="X минус, Y плюс">↖</button>
+            <button class="btn" data-j="0,1" aria-label="Y плюс">Y+</button>
+            <button class="btn" data-j="1,1" aria-label="X плюс, Y плюс">↗</button>
+            <button class="btn z up" data-z="-1" aria-label="Поднять по Z">Z ↑</button>
+            <button class="btn" data-j="-1,0" aria-label="X минус">X−</button>
+            <button class="btn home" data-act="home()" aria-label="Домашняя позиция">Дом</button>
+            <button class="btn" data-j="1,0" aria-label="X плюс">X+</button>
+            <button class="btn z down" data-z="1" aria-label="Опустить по Z">Z ↓</button>
+            <button class="btn" data-j="-1,-1" aria-label="X минус, Y минус">↙</button>
+            <button class="btn" data-j="0,-1" aria-label="Y минус">Y−</button>
+            <button class="btn" data-j="1,-1" aria-label="X плюс, Y минус">↘</button>
           </div>
-          <div class="row">
+          <div class="motion-keys hint"><kbd>←↑↓→</kbd> X/Y <kbd>PgUp</kbd> <kbd>PgDn</kbd> Z</div>
+          <div class="coordinates">
             <label class="field">X<input class="num" id="ax" value="0" inputmode="decimal"></label>
             <label class="field">Y<input class="num" id="ay" value="0" inputmode="decimal"></label>
             <label class="field">Z<input class="num" id="az" value="700" inputmode="decimal"></label>
-            <button class="btn" data-act="moveAbs()" style="align-self:end">Ехать</button>
-            <button class="btn ghost" data-act="setpos()" style="align-self:end">SetPos здесь</button>
           </div>
-          <div class="hint" id="moveHint">Проверка до отправки: коробка границ и углы плеч. Недостижимая точка не уйдёт на плату.</div>
-          <h2 style="margin-top:6px">Захват</h2>
+          <div class="motion-actions"><button class="btn primary" id="moveAbsBtn" data-act="moveAbs()" disabled>Ехать в точку</button><button class="btn ghost" data-act="setpos()">SetPos здесь</button></div>
+          <div class="hint" id="moveHint" hidden>Перед отправкой пульт проверит, достижима ли точка.</div>
+          <div class="hint warn" id="moveUnavailable">Подключитесь к серверу пульта.</div>
+          <h3 class="grip-heading">Захват</h3>
           <div class="row">
             <button class="btn" id="gripBtn" data-act="grip()">Сжать</button>
             <button class="btn" id="vacBtn" data-act="vac()">Вакуум выкл</button>
@@ -115,7 +167,11 @@
             <label class="toggle" style="align-self:end" title="Дешёвые модули реле включаются низким уровнем: реле щёлкает при включении платы и отпускает по команде — тогда поставь галку"><input type="checkbox" id="vacLowChk"><i></i>реле инверсное</label>
           </div>
         </div>
+      </div>
 
+      <details class="diagnostics">
+        <summary>Диагностика и параметры движения</summary>
+        <div class="grid g3">
         <div class="card">
           <h2>Датчики платформы <span class="state mute" id="sensBadge" style="margin-left:auto">—</span></h2>
           <div class="sensors">
@@ -186,11 +242,12 @@
           <dl class="kv"><dt>В очереди</dt><dd class="num" id="qCount">0</dd><dt>Цикл захвата</dt><dd id="qPick">—</dd><dt>Отправлено / циклов</dt><dd class="num" id="qStats">0 / 0</dd></dl>
           <div class="row"><button class="btn ghost sm" data-act="clearQueue()">Очистить очередь</button><button class="btn ghost sm" data-act="status()">Статус</button></div>
         </div>
-      </div>
+        </div>
+      </details>
     </section>
 
     <!-- ═══ КАЛИБРОВКА ═══ -->
-    <section class="screen" id="s-cal">
+    <section class="screen" id="s-cal" data-title="Калибровка">
       <div class="steps" id="steps">
         <div class="step now" data-i="0"><span class="n">ШАГ 1</span><b>Направления</b>
           <span class="hint">Дёрнуть мотор на +80 и сказать, куда пошло плечо. «Вверх» переворачивает знак.</span>
@@ -240,7 +297,7 @@
     </section>
 
     <!-- ═══ ЗРЕНИЕ ═══ -->
-    <section class="screen" id="s-vision">
+    <section class="screen" id="s-vision" data-title="Зрение">
       <div class="card clean" id="cleanCard">
         <div class="clean-head"><h2>Уборка печенья</h2><span class="state mute num" id="cleanState">—</span></div>
         <div class="clean-row">
@@ -322,14 +379,16 @@
           </div>
           <h2 style="margin-top:6px">Печенье · <span id="detN">0</span></h2>
           <div class="dtarget" id="detTarget" hidden></div>
-          <table class="det"><thead><tr><th>id</th><th>X мм</th><th>Y мм</th><th title="какие камеры видят печенье и насколько их оценки расходятся">камеры</th><th>мм/с</th><th>conf</th><th></th></tr></thead><tbody id="detRows"></tbody></table>
+          <div class="tscroll" role="region" aria-label="Таблица распознанных печений" tabindex="0">
+            <table class="det"><thead><tr><th>id</th><th>X мм</th><th>Y мм</th><th title="какие камеры видят печенье и насколько их оценки расходятся">камеры</th><th>мм/с</th><th>conf</th><th></th></tr></thead><tbody id="detRows"></tbody></table>
+          </div>
           <div class="hint">Одна строка — одно печенье, даже если его видят обе камеры. Серым — то, что авто-режим не возьмёт; причина под номером: камера не привязана, камеры расходятся, вне предела XY, ниже мин. conf, плечи не достают.</div>
         </div>
       </div>
     </section>
 
     <!-- ═══ НАСТРОЙКИ ═══ -->
-    <section class="screen" id="s-settings">
+    <section class="screen" id="s-settings" data-title="Настройки робота">
       <div class="grid g3">
         <div class="card"><h2>Рабочая область <span class="state mute" style="margin-left:auto" id="wsSaved">—</span></h2>
           <div class="minimap"><svg viewBox="-400 -400 800 800" id="mini"><circle r="505" fill="var(--accent-soft)" stroke="var(--accent)" stroke-opacity=".35"/><rect id="miniBox" x="-350" y="-350" width="700" height="700" fill="none" stroke="var(--accent)" stroke-width="3" stroke-dasharray="10 8"/><text x="0" y="-360" text-anchor="middle" font-size="26" fill="var(--muted)" font-family="IBM Plex Mono" id="miniT">—</text></svg></div>
@@ -353,7 +412,9 @@
           <div class="hint">Все три мотора едут синхронно: об/мин каждого — по его доле пути, разгон у всех одно время. Шаг 100 мм при 150 мм/с занимает ⅔ с. Качается платформа после стопа — увеличь разгон (200–300 мс) или сбавь скорость.</div>
           <div class="hint">MKS SERVO57D: 12–24 В, 0…5200 мА шагом 400, заводское 3200. Больше ток — больше момент и нагрев; выше номинала мотора не ставить.</div>
           <h2 style="margin-top:6px">Драйверы <button class="btn sm ghost" style="margin-left:auto" data-act="readDrivers()">Опросить</button></h2>
-          <table class="drv"><thead><tr><th>адрес</th><th>состояние</th><th>защита</th><th>питание</th><th>энкодер</th><th>импульсы</th></tr></thead><tbody id="drvRows"><tr><td colspan="6" class="hint">нажми «Опросить»</td></tr></tbody></table>
+          <div class="tscroll" role="region" aria-label="Таблица драйверов" tabindex="0">
+            <table class="drv"><thead><tr><th>адрес</th><th>состояние</th><th>защита</th><th>питание</th><th>энкодер</th><th>импульсы</th></tr></thead><tbody id="drvRows"><tr><td colspan="6" class="hint">нажми «Опросить»</td></tr></tbody></table>
+          </div>
           <div class="row"><button class="btn ghost sm" data-act="release()">Снять защиту</button><button class="btn ghost sm" data-act="enableMotors(true)">Включить моторы</button><button class="btn ghost sm" data-act="enableMotors(false)">Отпустить моторы</button></div>
           <div class="row"><label class="toggle" style="align-self:end"><input type="checkbox" id="idleChk"><i></i>отключать моторы после простоя</label><label class="field">через, мин<input class="num" id="idleMin" style="width:60px"></label><label class="field" title="куда отвезти платформу перед отключением: вне коробки, под ней должен быть пол">стоянка X<input class="num" id="idleX" style="width:64px"></label><label class="field">Y<input class="num" id="idleY" style="width:64px"></label><span class="state mute" id="idleState" style="align-self:end">—</span></div>
           <div class="hint" id="idleHint">Перед отключением платформа поднимается на высоту переезда, едет на стоянку и опускается к полу по дальномеру. За минуту — предупреждение; любое действие в пульте отменяет. После: «Включить моторы» → «Поза по камерам».</div>
@@ -370,7 +431,7 @@
     </section>
 
     <!-- ═══ ЛОГ ═══ -->
-    <section class="screen" id="s-log">
+    <section class="screen" id="s-log" data-title="Журнал событий">
       <div class="logwrap">
         <div class="card">
           <div class="row"><div class="chips" id="logFilter"><button aria-pressed="true">все</button><button>TX</button><button>RX</button><button>ошибки</button><button>события</button></div>
@@ -398,8 +459,7 @@
     </section>
   </main>
 </div>
-<div class="toasts" id="toasts"></div>
-<div class="foot" id="foot">соединение с сервером…</div>
+<div class="toasts" id="toasts" role="status"></div>
 <script src="/static/app.js"></script>
 </body>
 </html>
