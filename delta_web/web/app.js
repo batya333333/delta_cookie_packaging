@@ -15,7 +15,7 @@ let AUTO = {};          // xy_limit, min_conf
 let PORTS = [];
 let telemetryConnection = 'connecting';
 const LOG = [];
-let logFilter = 'все';
+let logFilter = '';
 let step = 20, calStepN = 40;
 let gripClosed = false;
 let followBase = null;
@@ -165,16 +165,16 @@ function renderState() {
   renderSystemStatus();
   // подключение
   $('connState').className = 'state ' + (conn ? 'ok' : st.connecting ? 'warn' : 'mute');
-  $('connState').textContent = st.connecting ? 'подключаю…' : conn ? (st.simulated ? 'симулятор' : 'подключено') : 'не подключено';
-  $('fwState').hidden = !(conn && st.firmware); $('fwState').textContent = 'fw ' + st.firmware;
+  $('connState').textContent = st.connecting ? 'Подключение…' : conn ? (st.simulated ? 'Симулятор' : 'Подключено') : 'Нет подключения';
+  $('fwState').hidden = !(conn && st.firmware); $('fwState').textContent = 'FW ' + st.firmware;
   $('connBtn').textContent = conn ? 'Отключить' : 'Подключить'; $('connBtn').disabled = !!st.connecting;
   $('simChk').disabled = !!(conn || st.connecting);
   if (conn) $('simChk').checked = !!st.simulated;
   // телеметрия
   const ph = (st.pose || {}).phase;
   $('pSync').className = 'pill ' + (!conn ? '' : st.synced && ph !== 'suspect' ? 'ok' : 'warn');
-  $('pSyncV').textContent = !conn ? '—' : st.synced ? (ph === 'suspect' ? 'под сомнением' : 'есть')
-    : {checking: 'определяю…', need_cal: 'мини-калибровка', released: 'моторы отпущены', calibration: 'калибровка'}[ph] || 'нет';
+  $('pSyncV').textContent = !conn ? '—' : st.synced ? (ph === 'suspect' ? 'Проверить' : 'Выполнена')
+    : {checking: 'Проверка…', need_cal: 'Нужна калибровка', released: 'Приводы отпущены', calibration: 'Калибровка'}[ph] || 'Требуется';
   $('pPosP').classList.toggle('moving', !!st.moving);
   for (const [id, value] of [['posX', st.x], ['posY', st.y], ['posZ', st.z]]) {
     setText($(id), conn ? Number(value).toFixed(1) : '—');
@@ -189,7 +189,7 @@ function renderState() {
     // подпись — только про то, что происходит сейчас: старое «Поза определена» после новой потери вводило бы в заблуждение
     const live = ['checking', 'need_cal', 'released', 'lost', 'calibration'].includes(ph);
     const pm = live ? (st.pose || {}).msg : '';
-    setText($('blockerText'), pm || 'Поза платформы не определена.');
+    setText($('blockerText'), pm || 'Положение платформы не определено.');
     $('blocker').classList.toggle('cal', ph === 'need_cal');
     $('poseCal').hidden = !(ph === 'need_cal' || ph === 'released');
     $('poseAutoBtn').disabled = ph === 'checking' || !!st.moving;
@@ -213,8 +213,9 @@ function renderState() {
   $('zhome').setAttribute('y1', zh); $('zhome').setAttribute('y2', zh); $('zhomeT').setAttribute('y', zh + 3);
   $('zpick').setAttribute('y1', zp); $('zpick').setAttribute('y2', zp); $('zpickT').setAttribute('y', zp + 3);
   // захват
-  $('vacBtn').textContent = st.vacuum ? 'Вакуум вкл' : 'Вакуум выкл'; $('vacBtn').style.background = st.vacuum ? 'var(--accent-soft)' : '';
-  $('gripBtn').textContent = gripClosed ? 'Разжать' : 'Сжать';
+  $('vacBtn').textContent = st.vacuum ? 'Вакуум включён' : 'Вакуум выключен';
+  $('vacBtn').setAttribute('aria-pressed', String(!!st.vacuum));
+  $('gripBtn').textContent = gripClosed ? 'Открыть захват' : 'Закрыть захват';
   if (!$('vacLowChk').matches(':focus')) $('vacLowChk').checked = !!st.vac_active_low;
   // контроль по энкодерам
   if (!$('feedCtl').matches(':focus')) $('feedCtl').value = st.feed;
@@ -380,7 +381,8 @@ function renderVision() {
   const v = VIS; if (!v) return;
   renderSystemStatus();
   const on = !!v.on;
-  $('cvBtn').textContent = v.starting ? '… загрузка модели' : on ? '■ Стоп зрения' : '▶ Старт зрения'; $('cvBtn').disabled = !!v.starting;
+  $('cvBtn').textContent = v.starting ? 'Запуск зрения…' : on ? 'Выключить зрение' : 'Включить зрение';
+  $('cvBtn').disabled = !!v.starting;
   const cams = v.cams || [];
   $('videos').classList.toggle('one', cams.length < 2);
   ['A', 'B'].forEach(r => { if (!cams.some(c => c.role === r)) $('videos').classList.remove('solo-' + r); });
@@ -514,7 +516,7 @@ function renderDetTable(rows, on) {
   let ph = tb.querySelector('tr.ph');
   if (!detSeen.size) {
     if (!ph) { tb.innerHTML = '<tr class="ph"><td colspan="7" class="hint"></td></tr>'; ph = tb.firstElementChild; }
-    setText(ph.firstElementChild, on ? 'в кадре пусто' : 'зрение выключено'); return;
+    setText(ph.firstElementChild, on ? 'Объекты не обнаружены' : 'Зрение выключено'); return;
   }
   if (ph) ph.remove();
   let prev = null;
@@ -549,16 +551,16 @@ function renderClean(c, ready) {
   if (!c || !$('cleanCard')) return;
   const go = $('cleanGo');
   go.disabled = !!c.on || !ready;
-  setText(go, c.on ? 'Убираю…' : '▶ Убрать все печенья');
+  setText(go, c.on ? 'Сбор выполняется…' : 'Запустить сбор');
   go.dataset.t = go.dataset.t || go.title;
-  const t = !ready && !c.on ? 'Нет позы или связи — подожди, пока пульт определит позу' : go.dataset.t;
+  const t = !ready && !c.on ? 'Для запуска требуется подключение и синхронизация положения' : go.dataset.t;
   if (go.title !== t) go.title = t;
   [...$('cleanSpeed').children].forEach(b => b.setAttribute('aria-pressed', String(b.dataset.sp === c.speed)));
-  const left = (c.left == null ? '' : ` · осталось ${c.left}`) + (c.hidden ? ` · скрыто ${c.hidden}` : '') + (c.looking ? ' · отъехал посмотреть' : '');
+  const left = (c.left == null ? '' : ` · осталось ${c.left}`) + (c.hidden ? ` · скрыто ${c.hidden}` : '') + (c.looking ? ' · повторный осмотр' : '');
   const st = $('cleanState');
-  const text = c.on ? `убираю: убрано ${c.picked}${left}` : (c.msg || (c.left == null ? 'зрение выключено' : `печений на коробке: ${c.left}`));
+  const text = c.on ? `Собрано ${c.picked}${left}` : (c.msg || (c.left == null ? 'Зрение выключено' : `На коробке ${c.left}`));
   setText(st, text);
-  const cls = 'state num ' + (c.on ? 'acc' : /^остановлено/.test(c.msg || '') ? 'warn' : /^готово/.test(c.msg || '') ? 'ok' : 'mute');
+  const cls = 'state ' + (c.on ? 'acc' : /^остановлено/.test(c.msg || '') ? 'warn' : /^готово/.test(c.msg || '') ? 'ok' : 'mute');
   if (st.className !== cls) st.className = cls;
 }
 
@@ -616,11 +618,17 @@ function renderHand(h) {
 /* ───────── отрисовка: калибровка и драйверы ───────── */
 function renderCal() {
   const c = CAL || {};
-  const fmtP = p => p ? `энкодер ${p.encoder.join(' · ')}   · импульсы ${p.pulses.join(' ')}` : '— не запомнен —';
+  const fmtP = p => p ? `Энкодеры ${p.encoder.join(' · ')} · импульсы ${p.pulses.join(' ')}` : 'Не записана';
   $('capT').textContent = fmtP(c.top); $('capB').textContent = fmtP(c.bottom);
   $('capTop').disabled = !dirsDoneFlag; $('capBot').disabled = !c.top; $('applyCal').disabled = !(c.top && c.bottom);
   let stepIdx = !dirsDoneFlag ? 0 : !c.top ? 1 : !c.bottom ? 2 : !(c.result && c.result.ok) ? 3 : 4;
-  [...$('steps').children].forEach((s, k) => { s.classList.toggle('done', k < stepIdx); s.classList.toggle('now', k === stepIdx); s.classList.toggle('lock', k > stepIdx); });
+  [...$('steps').children].forEach((step, index) => {
+    step.classList.toggle('done', index < stepIdx);
+    step.classList.toggle('now', index === stepIdx);
+    step.classList.toggle('lock', index > stepIdx);
+    if (index === stepIdx) step.setAttribute('aria-current', 'step');
+    else step.removeAttribute('aria-current');
+  });
   const r = c.result;
   if (r && r.ok) {
     $('calOut').innerHTML = `редуктор (по энкодерам)  <b>1 : ${r.gear}</b>   по моторам ${r.gear_per_motor.join(' / ')}\nверх   z = ${r.z_top.toFixed(1)}   угол ${r.angle_top.toFixed(1)}°\nниз    z = ${r.z_bottom.toFixed(1)}   угол ${r.angle_bottom.toFixed(1)}°\nдом    z = ${r.z_home}\nзона Z <b>${r.z_min} … ${r.z_max}</b>   (упор −3 мм)` + (c.z_now != null ? `\nсейчас платформа на z ≈ ${c.z_now}` : '') + (r.warnings || []).map(w => '\n⚠ ' + esc(w)).join('');
@@ -628,7 +636,7 @@ function renderCal() {
     [['lTop', r.z_top, 'верх ' + r.z_top.toFixed(0)], ['lHome', r.z_home, 'дом ' + r.z_home], ['lBot', r.z_bottom, 'низ ' + r.z_bottom.toFixed(0)]].forEach(([id, z, t]) => { const g = $(id); g.setAttribute('opacity', '1'); g.querySelector('line').setAttribute('y1', lz(z)); g.querySelector('line').setAttribute('y2', lz(z)); g.querySelector('text').setAttribute('y', lz(z) + 4); g.querySelector('text').textContent = t; });
     if (c.z_now != null) { $('lCur').setAttribute('opacity', '1'); $('lCur').setAttribute('cy', lz(c.z_now)); }
   } else if (!c.top && !c.bottom) {
-    $('calOut').textContent = 'Отметь направления, запомни верх и низ, введи расстояние — здесь появятся редуктор, зона Z, дом и текущая высота.';
+    $('calOut').textContent = 'Зафиксируйте верхнюю и нижнюю точки и введите расстояние между ними. Здесь появятся передаточное отношение, границы Z, исходная позиция и текущая высота.';
     ['lTop', 'lHome', 'lBot'].forEach(i => $(i).setAttribute('opacity', '.3')); $('lCur').setAttribute('opacity', '0');
   }
   if (c.quick_gear) $('qr').textContent = `новый редуктор 1:${c.quick_gear}`;
@@ -648,8 +656,8 @@ function renderDrivers(d) {
 /* ───────── лог ───────── */
 function addLog(rec) { LOG.push(rec); if (LOG.length > 800) LOG.shift(); if (rec.k === 'er') { errCount++; renderErrs(); } renderLogLine(rec); }
 function renderLogLine(rec) {
-  const f = {все: null, TX: 'tx', RX: 'rx', ошибки: 'er', события: 'ap'}[logFilter]; const q = $('logSearch').value.trim().toLowerCase();
-  if ((f && rec.k !== f && !(f === 'ap' && rec.k === 'wa')) || (q && !rec.text.toLowerCase().includes(q))) return;
+  const q = $('logSearch').value.trim().toLowerCase();
+  if ((logFilter && rec.k !== logFilter && !(logFilter === 'ap' && rec.k === 'wa')) || (q && !rec.text.toLowerCase().includes(q))) return;
   const el = $('log'); const d = document.createElement('div'); d.className = rec.k; d.innerHTML = `<time>${rec.t}</time>${esc(rec.text)}`; el.appendChild(d);
   while (el.children.length > 400) el.removeChild(el.firstChild);
   if ($('autoscroll').checked) el.scrollTop = el.scrollHeight;
@@ -657,7 +665,7 @@ function renderLogLine(rec) {
 function renderLog() { $('log').innerHTML = ''; LOG.slice(-400).forEach(renderLogLine); }
 function renderErrs() {
   const e = LOG.filter(l => l.k === 'er').slice(-6).reverse();
-  $('errs').innerHTML = e.length ? e.map(l => `<div>${l.t} ${esc(l.text)}</div>`).join('') : '<div class="none">ошибок не было</div>';
+  $('errs').innerHTML = e.length ? e.map(l => `<div>${l.t} ${esc(l.text)}</div>`).join('') : '<div class="none">Ошибки не зарегистрированы</div>';
   $('errBadge').hidden = !errCount; $('errBadge').textContent = errCount;
 }
 
@@ -878,7 +886,13 @@ $('devChips').addEventListener('click', e => { const b = e.target.closest('butto
 $('cleanSpeed').addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; api('clean_speed', {speed: b.dataset.sp}).catch(() => {}); });
 $('seg').addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; api('auto_mode', {mode: b.dataset.m}).catch(() => {}); });
 $('signs').addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; const dirs = [...(ST.motor_dir || [-1, -1, -1])]; const i = +b.dataset.m; dirs[i] *= -1; api('dirs', {dirs, save: true}).then(() => toast(`Мотор ${i + 1}: знак ${dirs[i] > 0 ? '+1' : '−1'} · сохранено · нужен SetPos`, 'warn')).catch(() => {}); });
-$('logFilter').addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; [...$('logFilter').children].forEach(x => x.setAttribute('aria-pressed', x === b)); logFilter = b.textContent; renderLog(); });
+$('logFilter').addEventListener('click', e => {
+  const button = e.target.closest('button[data-filter]');
+  if (!button) return;
+  for (const option of $('logFilter').children) option.setAttribute('aria-pressed', option === button);
+  logFilter = button.dataset.filter;
+  renderLog();
+});
 $('cmdIn').addEventListener('keydown', e => { if (e.key === 'Enter') A.sendCmd(); });
 
 // клик по кадру: «навести» — ось присоски на точку под курсором; «точка привязки» — отметить
