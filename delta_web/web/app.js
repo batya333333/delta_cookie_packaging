@@ -118,11 +118,8 @@ function renderSystemStatus() {
   $('telemetryNotice').hidden = online || ST.x === undefined;
   $('moveAbsBtn').disabled = !canMove;
   $('moveHint').hidden = !canMove;
-  $('moveUnavailable').hidden = !!canMove;
-  if (!canMove) {
-    setText($('moveUnavailable'), !online ? 'Дождитесь связи с сервером.' :
-      !ST.connected ? 'Подключите робота или симулятор.' : 'Сначала определите положение платформы.');
-  }
+  $('moveUnavailable').hidden = !!(online && ST.connected);
+  setText($('moveUnavailable'), online ? 'Подключите робота или симулятор.' : 'Дождитесь связи с сервером.');
   if (!online) {
     const lost = telemetryConnection === 'offline';
     setSystemStatus('server', lost ? 'Нет связи' : 'Подключение', lost ? 'crit' : 'warn');
@@ -178,8 +175,10 @@ function renderState() {
   $('pSync').className = 'pill ' + (!conn ? '' : st.synced && ph !== 'suspect' ? 'ok' : 'warn');
   $('pSyncV').textContent = !conn ? '—' : st.synced ? (ph === 'suspect' ? 'под сомнением' : 'есть')
     : {checking: 'определяю…', need_cal: 'мини-калибровка', released: 'моторы отпущены', calibration: 'калибровка'}[ph] || 'нет';
-  $('pPosP').className = 'pill position ' + (st.moving ? 'acc' : conn ? 'ok' : '');
-  $('pPos').textContent = conn ? fmtPos(st.x, st.y, st.z) : '—';
+  $('pPosP').classList.toggle('moving', !!st.moving);
+  for (const [id, value] of [['posX', st.x], ['posY', st.y], ['posZ', st.z]]) {
+    setText($(id), conn ? Number(value).toFixed(1) : '—');
+  }
   $('pQ').textContent = st.queue; $('pQueue').className = 'pill ' + (st.queue ? 'acc' : '');
   $('pModeV').textContent = {off: 'Ручной', move: 'К печенью', pick: 'Захват'}[st.auto_mode] || 'Ручной';
   $('pMode').className = 'pill ' + (st.auto_mode && st.auto_mode !== 'off' ? 'acc' : '');
@@ -190,7 +189,7 @@ function renderState() {
     // подпись — только про то, что происходит сейчас: старое «Поза определена» после новой потери вводило бы в заблуждение
     const live = ['checking', 'need_cal', 'released', 'lost', 'calibration'].includes(ph);
     const pm = live ? (st.pose || {}).msg : '';
-    setText($('blockerText'), pm || 'Положение платформы неизвестно. Определите позу, чтобы продолжить движение.');
+    setText($('blockerText'), pm || 'Поза платформы не определена.');
     $('blocker').classList.toggle('cal', ph === 'need_cal');
     $('poseCal').hidden = !(ph === 'need_cal' || ph === 'released');
     $('poseAutoBtn').disabled = ph === 'checking' || !!st.moving;
@@ -421,7 +420,7 @@ function renderVision() {
   const rows = (v.dets || []).slice().sort((a, b) => a.id - b.id);
   renderDetTable(rows, on);
   renderTarget(v.target, rows);
-  $('dets').innerHTML = rows.filter(r => r.x !== null && r.y !== null).map(r => `<circle cx="${r.x}" cy="${-r.y}" r="12" fill="var(--ok)" opacity="${r.ok ? .75 : .3}"/>`).join('');
+  $('dets').innerHTML = rows.filter(r => r.x !== null && r.y !== null).map(r => `<circle cx="${r.x}" cy="${-r.y}" r="12" fill="var(--cookie)" opacity="${r.ok ? .9 : .4}"/>`).join('');
   renderTopMap(v, rows);
   renderCamCal(v);
   const tp = v.top || {};
@@ -915,6 +914,6 @@ document.querySelectorAll('#videos img').forEach(img => img.addEventListener('cl
   }).catch(() => {}).finally(() => { aimBusy = false; });
 }));
 
-$('connPanel').open = window.matchMedia('(min-width: 961px)').matches;
+$('connPanel').open = window.matchMedia('(min-width: 1001px)').matches;
 connectEvents();
 A.listCameras(false).catch(() => {});

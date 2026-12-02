@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>RoboCookie Control</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231c3d6b'/%3E%3Ctext x='16' y='23' text-anchor='middle' font-size='20' font-family='monospace' fill='%23c7deff'%3EΔ%3C/text%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%232b4139'/%3E%3Ctext x='16' y='23' text-anchor='middle' font-size='20' font-family='monospace' fill='%23b1e7d5'%3EΔ%3C/text%3E%3C/svg%3E">
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
@@ -38,21 +38,21 @@
   <aside class="rail">
     <div class="brand"><div class="mark" aria-hidden="true">Δ</div><div><b>RoboCookie</b><small>Пульт дельта-робота</small></div></div>
     <nav class="nav" id="nav" aria-label="Разделы пульта">
-      <button data-s="control" aria-controls="s-control" aria-current="page" aria-keyshortcuts="1">
+      <button data-s="control" aria-label="Управление" aria-controls="s-control" aria-current="page" aria-keyshortcuts="1">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v18M3 12h18"/><circle cx="12" cy="12" r="6"/></svg>
-        <span>Управление</span><kbd aria-hidden="true">1</kbd>
+        <span class="nav-full">Управление</span><span class="nav-short" aria-hidden="true">Управл.</span><kbd aria-hidden="true">1</kbd>
       </button>
-      <button data-s="cal" aria-controls="s-cal" aria-keyshortcuts="2">
+      <button data-s="cal" aria-label="Калибровка" aria-controls="s-cal" aria-keyshortcuts="2">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20 20 4v16H4Zm7 0 9-9M9 15l2 2m3-7 2 2"/></svg>
-        <span>Калибровка</span><kbd aria-hidden="true">2</kbd>
+        <span class="nav-full">Калибровка</span><span class="nav-short" aria-hidden="true">Калибр.</span><kbd aria-hidden="true">2</kbd>
       </button>
       <button data-s="vision" aria-controls="s-vision" aria-keyshortcuts="3">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12s3-6 9-6 9 6 9 6-3 6-9 6-9-6-9-6Z"/><circle cx="12" cy="12" r="2.5"/></svg>
         <span>Зрение</span><kbd aria-hidden="true">3</kbd>
       </button>
-      <button data-s="settings" aria-controls="s-settings" aria-keyshortcuts="4">
+      <button data-s="settings" aria-label="Настройки" aria-controls="s-settings" aria-keyshortcuts="4">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5v3m0 4v7m7-14v7m0 4v3m7-14v3m0 4v7M2.5 10h5m2 4h5m2-4h5"/></svg>
-        <span>Настройки</span><kbd aria-hidden="true">4</kbd>
+        <span class="nav-full">Настройки</span><span class="nav-short" aria-hidden="true">Настр.</span><kbd aria-hidden="true">4</kbd>
       </button>
       <button data-s="log" aria-controls="s-log" aria-keyshortcuts="5">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4h12v16H6zM9 8h6m-6 4h6m-6 4h4"/></svg>
@@ -73,32 +73,26 @@
   <main class="main">
     <h1 class="page-title" id="pageTitle">Управление роботом</h1>
     <div class="telemetry" role="group" aria-label="Телеметрия робота">
-      <span class="pill position" id="pPosP"><span class="dot" aria-hidden="true"></span><span>Позиция X / Y / Z, мм</span><b class="num" id="pPos">—</b></span>
-      <span class="pill" id="pSync"><span class="dot" aria-hidden="true"></span><span>Синхронизация</span><b id="pSyncV">—</b></span>
-      <span class="pill" id="pQueue"><span class="dot" aria-hidden="true"></span><span>Очередь</span><b class="num" id="pQ">0</b></span>
-      <span class="pill" id="pVerify"><span class="dot" aria-hidden="true"></span><span>Энкодеры</span><b id="pVer">—</b></span>
-      <span class="pill" id="pMode"><span class="dot" aria-hidden="true"></span><span>Режим</span><b id="pModeV">Ручной</b></span>
+      <div class="position" id="pPosP" aria-label="Координаты в миллиметрах">
+        <div class="position-axis"><span>X</span><b class="num" id="posX">—</b></div>
+        <div class="position-axis"><span>Y</span><b class="num" id="posY">—</b></div>
+        <div class="position-axis"><span>Z</span><b class="num" id="posZ">—</b></div>
+        <span class="position-unit">мм</span>
+      </div>
+      <div class="machine-readings">
+        <span class="pill" id="pSync"><span class="dot" aria-hidden="true"></span><span>Синхронизация</span><b id="pSyncV">—</b></span>
+        <span class="pill" id="pQueue"><span>Очередь</span><b class="num" id="pQ">0</b></span>
+        <span class="pill" id="pVerify"><span class="dot" aria-hidden="true"></span><span>Энкодеры</span><b id="pVer">—</b></span>
+        <span class="pill" id="pMode"><span>Режим</span><b id="pModeV">Ручной</b></span>
+      </div>
     </div>
     <p class="telemetry-notice" id="telemetryNotice" hidden>Показаны последние полученные данные.</p>
 
     <!-- ═══ УПРАВЛЕНИЕ ═══ -->
     <section class="screen on" id="s-control" data-title="Управление роботом">
-      <div class="blocker" id="blocker" hidden>
-        <span id="blockerText">Положение платформы неизвестно. Определите позу, чтобы продолжить движение.</span>
-        <button class="btn primary" data-act="poseAuto()" id="poseAutoBtn" title="Углы плеч по энкодерам, сверка с метками платформы в камере A и с дальномером — ничего не двигается. Пульт делает это сам после запуска, упора, СТОП и включения моторов">Определить позу</button>
-        <span class="blocker-cal" id="poseCal" hidden><button class="btn primary" data-act="poseLift()" title="Сырой ход только вверх, кусками по дальномеру, пока камера A не увидит хотя бы две метки платформы — потом поза определится сама (не выше 20 см)">Поднять и найти</button><button class="btn" data-act="enableMotors(false)" title="Платформа перестанет держаться — придерживай">Отпустить моторы</button><button class="btn" data-act="enableMotors(true)" title="Поставил платформу над коробкой в кадр камеры A — включить, и поза определится сама">Включить моторы</button></span>
-        <button class="btn" data-act="lift(30)" title="Сырой ход вверх, пока просвет не вырастет на 30 мм — синхронизация не нужна. Когда платформа висит слишком низко и метки не видны">▲ Поднять</button>
-        <details class="blocker-manual"><summary>вручную</summary>
-          <button class="btn" data-act="camSync()" title="X/Y — по меткам платформы в кадрах камер, высота — по дальномеру (пол или крышка — выберут метки)">Поза по камерам</button>
-          <button class="btn" data-act="adopt()" id="adoptBanner" title="Плата читает углы плеч по энкодерам и объявляет эту точку текущей — ничего не двигается">Принять позу по энкодерам</button>
-          <button class="btn" data-act="setposTof()" id="tofPosBanner" title="Высота по реальному просвету и уровню пола, X/Y — по камере A или энкодерам; если платформа ниже рабочей зоны, сначала сама поднимется">Высота по датчику</button>
-          <button class="btn" data-act="setpos()" title="Объявить текущей точкой то, что введено в полях X/Y/Z. Плата обнулит энкодеры в этой точке: если платформа не там — собьётся всё. Сначала сверка с дальномером и камерой">SetPos по полям</button>
-          <button class="btn" data-act="levelSetpos()" title="Все три плеча выставлены горизонтально (уровень на плечо) — модель сама посчитает высоту">Плечи горизонтальны → SetPos</button>
-        </details>
-      </div>
       <div class="control-layout">
         <div class="card workspace-card">
-          <div class="workspace-head"><h2>Рабочая область</h2><span class="map-unit">X / Y / Z</span></div>
+          <div class="workspace-head"><h2>Рабочая область</h2><span class="map-unit">Вид сверху</span></div>
           <div class="map">
             <svg viewBox="-380 -380 760 760" id="map" aria-label="Вид сверху: рабочая зона X/Y">
               <defs>
@@ -106,7 +100,7 @@
                 <pattern id="gr" width="100" height="100" patternUnits="userSpaceOnUse"><rect width="100" height="100" fill="url(#minorGrid)"/><path d="M100 0H0V100" fill="none" stroke="var(--line-strong)" stroke-width="1.5"/></pattern>
               </defs>
               <rect x="-380" y="-380" width="760" height="760" fill="url(#gr)"/>
-              <rect id="box" x="-350" y="-350" width="700" height="700" fill="var(--accent-soft)" stroke="var(--accent)" stroke-opacity=".5" stroke-dasharray="6 6"/>
+              <rect id="box" x="-350" y="-350" width="700" height="700" fill="var(--plot-area)" stroke="var(--accent)" stroke-opacity=".65" stroke-dasharray="6 6"/>
               <rect id="dropZone" x="-40" y="-140" width="80" height="80" fill="var(--warn-soft)" stroke="var(--warn)" rx="6"/>
               <text id="dropT" x="0" y="-92" text-anchor="middle" font-size="18" fill="var(--warn)" font-family="IBM Plex Mono">сброс</text>
               <line x1="-350" y1="0" x2="350" y2="0" stroke="var(--line-strong)"/><line x1="0" y1="-350" x2="0" y2="350" stroke="var(--line-strong)"/>
@@ -128,11 +122,24 @@
             </svg>
           </div>
           <div class="legend"><span><i class="legend-target"></i>Задание</span><span><i class="legend-position"></i>Факт по энкодерам</span><span><i class="legend-drop"></i>Зона сброса</span><span><i class="legend-cookie"></i>Печенье</span></div>
-          <div class="hint">Пунктир показывает границы X/Y. Чем меньше Z, тем выше платформа.</div>
+          <div class="hint map-note">Пунктир обозначает границы X/Y. Чем меньше Z, тем выше платформа.</div>
         </div>
 
         <div class="card motion-card">
           <h2>Движение</h2>
+          <div class="blocker" id="blocker" hidden>
+            <span id="blockerText">Поза платформы не определена.</span>
+            <button class="btn primary" data-act="poseAuto()" id="poseAutoBtn" title="Углы плеч по энкодерам, сверка с метками платформы в камере A и с дальномером — ничего не двигается. Пульт делает это сам после запуска, упора, СТОП и включения моторов">Определить позу</button>
+            <span class="blocker-cal" id="poseCal" hidden><button class="btn primary" data-act="poseLift()" title="Сырой ход только вверх, кусками по дальномеру, пока камера A не увидит хотя бы две метки платформы — потом поза определится сама (не выше 20 см)">Поднять и найти</button><button class="btn" data-act="enableMotors(false)" title="Платформа перестанет держаться — придерживай">Отпустить моторы</button><button class="btn" data-act="enableMotors(true)" title="Поставил платформу над коробкой в кадр камеры A — включить, и поза определится сама">Включить моторы</button></span>
+            <button class="btn" data-act="lift(30)" title="Сырой ход вверх, пока просвет не вырастет на 30 мм — синхронизация не нужна. Когда платформа висит слишком низко и метки не видны">▲ Поднять</button>
+            <details class="blocker-manual"><summary>Ручная синхронизация</summary>
+              <button class="btn" data-act="camSync()" title="X/Y — по меткам платформы в кадрах камер, высота — по дальномеру (пол или крышка — выберут метки)">Поза по камерам</button>
+              <button class="btn" data-act="adopt()" id="adoptBanner" title="Плата читает углы плеч по энкодерам и объявляет эту точку текущей — ничего не двигается">Принять позу по энкодерам</button>
+              <button class="btn" data-act="setposTof()" id="tofPosBanner" title="Высота по реальному просвету и уровню пола, X/Y — по камере A или энкодерам; если платформа ниже рабочей зоны, сначала сама поднимется">Высота по датчику</button>
+              <button class="btn" data-act="setpos()" title="Объявить текущей точкой то, что введено в полях X/Y/Z. Плата обнулит энкодеры в этой точке: если платформа не там — собьётся всё. Сначала сверка с дальномером и камерой">SetPos по полям</button>
+              <button class="btn" data-act="levelSetpos()" title="Все три плеча выставлены горизонтально (уровень на плечо) — модель сама посчитает высоту">Плечи горизонтальны → SetPos</button>
+            </details>
+          </div>
           <div class="row motion-step"><span>Шаг, мм</span>
             <div class="chips" id="stepChips"><button>5</button><button>10</button><button aria-pressed="true">20</button><button>50</button><button>100</button></div>
           </div>
