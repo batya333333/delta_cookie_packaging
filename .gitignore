@@ -11,3 +11,20 @@ __pycache__/
 delta_web/tools/__pycache__/
 # кэш разметки YOLO: пересобирается сам при обучении, пути в нём — с этого компьютера
 *.cache
+
+# Camera captures, datasets and training images
+/delta_web/autocal_frames/**/*.jpg
+/delta_web/autocal_frames/**/*.png
+/delta_web/autocal_frames/**/*.mp4
+/delta_web/dataset/**/*.jpg
+/delta_web/dataset/**/*.png
+/delta_web/dataset/**/*.mp4
+/delta_web/datasets/**/*.jpg
+/delta_web/datasets/**/*.png
+/delta_web/datasets/**/*.mp4
+/delta_web/demo_frames/**/*.jpg
+/delta_web/demo_frames/**/*.png
+/delta_web/demo_frames/**/*.mp4
+/delta_web/runs/**/*.jpg
+/delta_web/runs/**/*.png
+/delta_web/runs/**/*.mp4
